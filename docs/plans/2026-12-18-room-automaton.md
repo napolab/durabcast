@@ -322,6 +322,28 @@ rebuild with `Unknown` (§2.4), `fireAlarm` with `NoAlarm` (the alarm is consume
 `alarm()` runs), and `connect` with the stored value. If T4 changes this, update `handle`
 in the spec to match.
 
+## 5.1 T3 + T4 as implemented (#25)
+
+T3 and T4 landed together. Differences from §2 that later tasks build on:
+
+- `RoomConfig` has only `autoClose` (`off` | `alarm`); `clientMessages` comes with T6, `lazy` with T8.
+  `CloseCause` is only `stale`, `ConnPhase` only `open` | `closing`; T5/T7 add `peer`, `fault`, `greeting`.
+- `peerClosed` **drops** the conn (no `close` reply) so that behaviour stays unchanged until T5, which
+  turns it into the spec's `upsert closing(peer)` + normalized `closeFrame` + guarded `close`.
+  `send` and `close` are unguarded in `run` until T5 (`sendFailed`).
+- `lastSeenOf` is `autoResponseAt ?? connectedAt` (what `isAliveSocket` always did), not `max`: an
+  existing e2e case mocks an auto-response older than `connectedAt`. Identical in production.
+- `webSocketMessage` still calls `this.broadcast(message)`; the `clientMessage` row exists and is
+  table-tested, but the driver uses it only from T6.
+- The driver loop is the pure `settle(room, machine, run, maxSteps = 10_000)` in `room-machine.ts`;
+  `dispatch` in `index.ts` is `settle(transition(rebuild(snapshot(alarm)), event), machine, run)`.
+  The effect-order test is a unit test on `settle`.
+- The config is built from the `AUTO_CLOSE` / `INTERVAL` / `TIMEOUT` getters, not `options`, so
+  subclasses that override those getters keep working.
+- Pinned in workerd (e2e): inside `webSocketClose` the socket is `CLOSING` and no longer listed by
+  `getWebSockets()`; after a server `close()` it stays listed as `CLOSING`. `close()` throws for
+  1005/1006/1015/999/5000 (input for T5's normalization).
+
 ## 6. Open decisions for the user
 
 1. **`sessions`.** A deprecated getter (TS2610 for subclasses that redeclare it) or plain

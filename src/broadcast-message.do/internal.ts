@@ -10,8 +10,7 @@ export interface InternalBroadcastMessage extends DurableObject {
   // user custom options
   options: BroadcastMessageOptions;
 
-  // internal state
-  sessions: Set<WebSocket>;
+  // internal state (the connection set is ctx.getWebSockets(), rebuilt per event: #25)
   app: BroadcastMessageAppType;
 
   // internal methods
@@ -21,4 +20,5 @@ export interface InternalBroadcastMessage extends DurableObject {
   // public methods
   broadcast(message: string, options?: BroadcastOptions): void;
   isAliveSocket(ws: WebSocket): boolean;
+  alarm(): Promise<void>;
 }

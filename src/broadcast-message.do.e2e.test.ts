@@ -21,7 +21,7 @@ describe('BroadcastMessage Durable Object', () => {
       await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
         expect(instance).toBeInstanceOf(BroadcastMessage);
         expect(state.getWebSocketAutoResponse()).toEqual(instance.REQUEST_RESPONSE_PAIR);
-        expect(instance.sessions.size).toBe(0);
+        expect(state.getWebSockets().length).toBe(0);
       });
     });
   });
@@ -43,7 +43,7 @@ describe('BroadcastMessage Durable Object', () => {
 
         const alarm = await state.storage.getAlarm();
         expect(alarm).toBe(date.getTime() + instance.INTERVAL);
-        expect(instance.sessions.size).toBe(1);
+        expect(state.getWebSockets().length).toBe(1);
       });
     });
 
@@ -66,7 +66,7 @@ describe('BroadcastMessage Durable Object', () => {
         expect(res.webSocket).toBeInstanceOf(WebSocket);
         const alarm = await state.storage.getAlarm();
         expect(alarm).toBe(date.getTime() + instance.INTERVAL);
-        expect(instance.sessions.size).toBe(1);
+        expect(state.getWebSockets().length).toBe(1);
       });
     });
   });
@@ -119,14 +119,14 @@ describe('BroadcastMessage Durable Object', () => {
       const date = new Date();
       vi.setSystemTime(date);
 
-      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
         const roomId = 'room1';
         const uid = 'user1';
         await instance.createRoom(roomId, uid);
-        const ws = Array.from(instance.sessions.values()).at(0)!;
+        const ws = state.getWebSockets().at(0)!;
 
-        const state = ws.deserializeAttachment();
-        expect(state).toEqual({
+        const attachment = ws.deserializeAttachment();
+        expect(attachment).toEqual({
           roomId,
           uid,
           connectedAt: date,
@@ -145,9 +145,9 @@ describe('BroadcastMessage Durable Object', () => {
       const id = env.BROADCAST_MESSAGE.newUniqueId();
       const stub = env.BROADCAST_MESSAGE.get(id);
 
-      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
         await instance.createRoom('room1', 'user1');
-        const server = Array.from(instance.sessions.values()).at(0)!;
+        const server = state.getWebSockets().at(0)!;
         vi.spyOn(server, 'send');
 
         if (excludes) {
@@ -173,7 +173,7 @@ describe('BroadcastMessage Durable Object', () => {
 
       await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
         await instance.createRoom('room1', 'user1');
-        const ws = Array.from(instance.sessions.values()).at(0)!;
+        const ws = state.getWebSockets().at(0)!;
 
         const offsetTime = offset(instance.TIMEOUT);
         vi.setSystemTime(new Date(date.getTime() + offsetTime));
@@ -198,7 +198,7 @@ describe('BroadcastMessage Durable Object', () => {
 
       await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
         await instance.createRoom('room1', 'user1');
-        const ws = Array.from(instance.sessions.values()).at(0)!;
+        const ws = state.getWebSockets().at(0)!;
 
         const offsetTime = offset(instance.TIMEOUT);
         vi.spyOn(state, 'getWebSocketAutoResponseTimestamp').mockReturnValue(new Date(date.getTime() + offsetTime));
@@ -213,9 +213,9 @@ describe('BroadcastMessage Durable Object', () => {
       const id = env.BROADCAST_MESSAGE.newUniqueId();
       const stub = env.BROADCAST_MESSAGE.get(id);
 
-      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
         await instance.createRoom('room1', 'user1');
-        const server = Array.from(instance.sessions.values()).at(0)!;
+        const server = state.getWebSockets().at(0)!;
         vi.spyOn(instance, 'broadcast');
 
         await instance.webSocketMessage?.(server, 'message');
@@ -339,7 +339,7 @@ describe('BroadcastMessage Durable Object with Options', () => {
 
       await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
         await instance.createRoom('room1', 'user1');
-        const ws = Array.from(instance.sessions.values()).at(0)!;
+        const ws = state.getWebSockets().at(0)!;
 
         const offsetTime = newTimeout + 1;
         vi.setSystemTime(new Date(date.getTime() + offsetTime));
@@ -383,7 +383,7 @@ describe('BroadcastMessage Durable Object with Options', () => {
         await instance.createRoom('room1', 'user1');
         expect(state.storage.setAlarm).toHaveBeenCalledWith(date.getTime() + options.interval!);
 
-        const ws = Array.from(instance.sessions.values()).at(0)!;
+        const ws = state.getWebSockets().at(0)!;
         const offsetTime = options.timeout! + 1;
         vi.setSystemTime(new Date(date.getTime() + offsetTime));
         expect(instance.isAliveSocket(ws)).toBe(false);
@@ -391,6 +391,179 @@ describe('BroadcastMessage Durable Object with Options', () => {
         expect(instance.REQUEST_RESPONSE_PAIR.request).toBe('ping');
         expect(instance.REQUEST_RESPONSE_PAIR.response).toBe('pong');
       });
+    });
+  });
+});
+
+// #25: the room is rebuilt from ctx.getWebSockets() on every event, nothing is mirrored.
+describe('BroadcastMessage room state is rebuilt per event (#25)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const connect = async (stub: DurableObjectStub, uid: string) => {
+    const res = await stub.fetch(`http://localhost/rooms/room1?uid=${uid}`, { headers: { Upgrade: 'websocket' } });
+    const client = res.webSocket;
+    if (client === null) throw new Error('no websocket');
+    client.accept();
+    return client;
+  };
+
+  it('a fresh instance over the same state reaches the existing sockets', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+
+      const fresh = new BroadcastMessage(state, env) as unknown as InternalBroadcastMessage;
+      fresh.broadcast('hello');
+
+      expect(server.send).toHaveBeenCalledWith('hello');
+    });
+  });
+
+  it('auto-closes a stale socket that was accepted outside createRoom', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const pair = new WebSocketPair();
+      const server = pair[1];
+      state.acceptWebSocket(server);
+      server.serializeAttachment({
+        roomId: 'room1',
+        uid: 'user1',
+        connectedAt: new Date(Date.now() - instance.TIMEOUT),
+      });
+      vi.spyOn(server, 'close');
+
+      await instance.alarm();
+
+      expect(server.close).toHaveBeenCalledWith(1000, 'idle timeout');
+    });
+  });
+
+  it('pins the readyState assumption behind rebuild', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    const seen: { readyState: number; listed: boolean }[] = [];
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage & DurableObject, state) => {
+      const original = instance.webSocketClose?.bind(instance);
+      instance.webSocketClose = (ws, code, reason, wasClean) => {
+        seen.push({ readyState: ws.readyState, listed: state.getWebSockets().includes(ws) });
+        return original?.(ws, code, reason, wasClean);
+      };
+    });
+
+    // a peer close: webSocketClose sees a CLOSING socket that getWebSockets() no longer lists
+    const client = await connect(stub, 'user1');
+    client.close(1000, 'bye');
+    await vi.waitFor(() => expect(seen).toEqual([{ readyState: WebSocket.CLOSING, listed: false }]));
+
+    // a server close: the socket stays listed, CLOSING, so rebuild must filter on readyState
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user2');
+      await instance.createRoom('room1', 'user3');
+      const byUid = (uid: string) => state.getWebSockets().find((ws) => ws.deserializeAttachment().uid === uid);
+      const closed = byUid('user2')!;
+      const live = byUid('user3')!;
+      closed.close(1000, 'done');
+      expect(byUid('user2')?.readyState).toBe(WebSocket.CLOSING);
+      expect(live.readyState).toBe(WebSocket.OPEN);
+
+      vi.spyOn(live, 'send');
+      expect(() => instance.broadcast('after close')).not.toThrow();
+      expect(live.send).toHaveBeenCalledWith('after close');
+    });
+  });
+
+  it('deletes the alarm when the last socket is closed by its peer', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    const client = await connect(stub, 'user1');
+    const armed = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(armed).not.toBeNull();
+
+    client.close(1000, 'bye');
+
+    await vi.waitFor(async () => {
+      const alarm = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+      expect(alarm).toBeNull();
+    });
+  });
+
+  it('keeps the alarm while another socket is still open', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    const first = await connect(stub, 'user1');
+    await connect(stub, 'user2');
+    const armed = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+
+    first.close(1000, 'bye');
+
+    await vi.waitFor(async () => {
+      const count = await runInDurableObject(stub, (_instance, state) => state.getWebSockets().length);
+      expect(count).toBe(1);
+    });
+    const alarm = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(alarm).toBe(armed);
+  });
+
+  it('alarm() closes every stale socket and does not re-arm', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      await instance.createRoom('room1', 'user2');
+      const sockets = state.getWebSockets();
+      for (const ws of sockets) vi.spyOn(ws, 'close');
+      vi.spyOn(state.storage, 'setAlarm');
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + instance.TIMEOUT);
+
+      await instance.alarm();
+
+      for (const ws of sockets) {
+        expect(ws.close).toHaveBeenCalledWith(1000, 'idle timeout');
+        expect(ws.readyState).toBe(WebSocket.CLOSING);
+      }
+      expect(state.storage.setAlarm).not.toHaveBeenCalled();
+    });
+  });
+
+  it('alarm() closes only the stale socket and re-arms for the others', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      vi.useFakeTimers();
+      const now = Date.now();
+      await instance.createRoom('room1', 'user1');
+      vi.setSystemTime(now + instance.TIMEOUT);
+      await instance.createRoom('room1', 'user2');
+      const byUid = (uid: string) => state.getWebSockets().find((ws) => ws.deserializeAttachment().uid === uid)!;
+      const old = byUid('user1');
+      const fresh = byUid('user2');
+      vi.spyOn(old, 'close');
+      vi.spyOn(fresh, 'close');
+      vi.spyOn(state.storage, 'setAlarm');
+
+      await instance.alarm();
+
+      expect(old.close).toHaveBeenCalledWith(1000, 'idle timeout');
+      expect(fresh.close).not.toHaveBeenCalled();
+      expect(state.storage.setAlarm).toHaveBeenCalledWith(now + instance.TIMEOUT + instance.INTERVAL);
+    });
+  });
+
+  it('keeps the deprecated sessions getter in sync with getWebSockets()', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage & { sessions: Set<WebSocket> }, state) => {
+      await instance.createRoom('room1', 'user1');
+      const pair = new WebSocketPair();
+      state.acceptWebSocket(pair[1]);
+
+      expect(instance.sessions).toEqual(new Set(state.getWebSockets()));
+      expect(instance.sessions.size).toBe(2);
     });
   });
 });

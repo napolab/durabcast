@@ -1,5 +1,20 @@
 import { DurableObject } from 'cloudflare:workers';
 import { createApp } from './app';
+import {
+  type Alarm,
+  DEFAULT_INTERVAL,
+  DEFAULT_TIMEOUT,
+  type RoomEffect,
+  type RoomEvent,
+  type Snapshot,
+  alarmOf,
+  createRoomMachine,
+  isStale,
+  lastSeenOf,
+  rebuild,
+  settle,
+  toRoomConfig,
+} from './room-machine';
 
 import type { Env } from 'hono';
 import type { BroadcastMessageOptions, BroadcastOptions, WebSocketAttachment } from './types';
@@ -8,8 +23,8 @@ type BroadcastMessageAppType = ReturnType<typeof createApp>;
 class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']> {
   protected options: BroadcastMessageOptions = {
     autoClose: true,
-    interval: 30 * 1000,
-    timeout: 60 * 1000,
+    interval: DEFAULT_INTERVAL,
+    timeout: DEFAULT_TIMEOUT,
     requestResponsePair: {
       request: 'ping',
       response: 'pong',
@@ -19,10 +34,10 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     return this.options.autoClose ?? true;
   }
   protected get INTERVAL() {
-    return this.options.interval ?? 30 * 1000;
+    return this.options.interval ?? DEFAULT_INTERVAL;
   }
   protected get TIMEOUT() {
-    return this.options.timeout ?? 60 * 1000;
+    return this.options.timeout ?? DEFAULT_TIMEOUT;
   }
   protected get REQUEST_RESPONSE_PAIR() {
     return new WebSocketRequestResponsePair(
@@ -31,7 +46,13 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     );
   }
 
-  protected sessions = new Set<WebSocket>();
+  /**
+   * @deprecated The connection set is no longer mirrored in memory (#25): it is
+   * `this.ctx.getWebSockets()`, read on every event. This getter returns a fresh copy of it.
+   */
+  protected get sessions(): Set<WebSocket> {
+    return new Set(this.ctx.getWebSockets());
+  }
   private app = createApp({
     createRoom: this.createRoom.bind(this),
   });
@@ -46,9 +67,6 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
 
   protected async onStart(): Promise<void> {
     this.ctx.setWebSocketAutoResponse(this.REQUEST_RESPONSE_PAIR);
-    for (const ws of this.ctx.getWebSockets()) {
-      this.sessions.add(ws);
-    }
   }
 
   protected async createRoom(roomId: string, uid: string): Promise<WebSocket> {
@@ -56,42 +74,32 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     const client = pair[0];
     const server = pair[1];
 
+    // Storage I/O keeps the input gate closed, so no other event interleaves before dispatch.
+    const alarm = alarmOf(await this.ctx.storage.getAlarm());
     this.ctx.acceptWebSocket(server);
-    this.sessions.add(server);
     server.serializeAttachment({
       roomId,
       uid,
       connectedAt: new Date(),
     } satisfies WebSocketAttachment);
-
-    if (this.AUTO_CLOSE) {
-      const alarm = await this.ctx.storage.getAlarm();
-      if (alarm === null) {
-        await this.ctx.storage.setAlarm(Date.now() + this.INTERVAL);
-      }
-    }
+    this.dispatch({ kind: 'connected', socket: server, uid }, alarm);
 
     return client;
   }
 
   broadcast(message: string | ArrayBuffer, options: BroadcastOptions = {}): void {
     const { excludes = [], uid = [] } = options;
-
-    for (const ws of this.ctx.getWebSockets()) {
-      const state: WebSocketAttachment = ws.deserializeAttachment();
-      if (excludes.includes(ws)) continue;
-      if (uid.length > 0 && !uid.includes(state.uid)) continue;
-
-      ws.send(message);
-    }
+    this.dispatch({ kind: 'published', data: message, target: { uid, excludes } }, { kind: 'unknown' });
   }
 
   isAliveSocket(ws: WebSocket): boolean {
     const state: WebSocketAttachment = ws.deserializeAttachment();
-    const pingAt = this.ctx.getWebSocketAutoResponseTimestamp(ws);
-    const responseAt = pingAt ?? state.connectedAt;
+    const lastSeenAt = lastSeenOf({
+      connectedAt: state.connectedAt.getTime(),
+      autoResponseAt: this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? null,
+    });
 
-    return Date.now() - responseAt.getTime() < this.TIMEOUT;
+    return !isStale({ lastSeenAt }, Date.now(), this.TIMEOUT);
   }
 
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
@@ -99,7 +107,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   }
 
   webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): void {
-    this.sessions.delete(ws);
+    this.dispatch({ kind: 'peerClosed', socket: ws, code, reason }, { kind: 'unknown' });
   }
 
   fetch(request: Request): Response | Promise<Response> {
@@ -107,22 +115,65 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   }
 
   async alarm(): Promise<void> {
-    if (this.AUTO_CLOSE) {
-      for (const ws of this.sessions) {
-        if (!this.isAliveSocket(ws)) {
-          ws.close();
-          this.sessions.delete(ws);
-        }
-      }
+    // The alarm that is firing has been consumed: none is scheduled while alarm() runs.
+    this.dispatch({ kind: 'alarmFired' }, { kind: 'none' });
+  }
 
-      const alarm = await this.ctx.storage.getAlarm();
-      if (this.sessions.size > 0 && alarm === null) {
-        await this.ctx.storage.setAlarm(Date.now() + this.INTERVAL);
+  // ---- driver: the only impure part of the room (see ./room-machine.ts)
+
+  private snapshot(alarm: Alarm): Snapshot<WebSocket> {
+    return {
+      now: Date.now(),
+      alarm,
+      sockets: this.ctx.getWebSockets().map((socket) => {
+        const attachment: WebSocketAttachment = socket.deserializeAttachment();
+        return {
+          socket,
+          open: socket.readyState === WebSocket.OPEN,
+          uid: attachment.uid,
+          connectedAt: attachment.connectedAt.getTime(),
+          autoResponseAt: this.ctx.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? null,
+        };
+      }),
+    };
+  }
+
+  // One synchronous loop for every handler: rebuild, apply the event, run fx to a fixpoint.
+  // Nothing is awaited in between, so no other event can observe a half-settled room.
+  private dispatch(event: RoomEvent<WebSocket>, alarm: Alarm): void {
+    const machine = createRoomMachine<WebSocket>(
+      toRoomConfig({ autoClose: this.AUTO_CLOSE, interval: this.INTERVAL, timeout: this.TIMEOUT }),
+    );
+    settle(machine.transition(rebuild(this.snapshot(alarm)), event), machine, (effect) => this.run(effect));
+  }
+
+  private run(effect: RoomEffect<WebSocket>): RoomEvent<WebSocket> {
+    switch (effect.kind) {
+      case 'send':
+        effect.socket.send(effect.data);
+        return { kind: 'sent', socket: effect.socket };
+      case 'close':
+        effect.socket.close(effect.code, effect.reason);
+        return { kind: 'closeDone', socket: effect.socket };
+      // Storage writes are ordered and the output gate holds outgoing messages until they are
+      // durable, so the completion is dispatched without awaiting.
+      case 'setAlarm':
+        this.ctx.storage
+          .setAlarm(effect.at)
+          .catch((error: unknown) => console.error('durabcast: setAlarm failed', error));
+        return { kind: 'alarmSet', at: effect.at };
+      case 'deleteAlarm':
+        this.ctx.storage.deleteAlarm().catch((error: unknown) => console.error('durabcast: deleteAlarm failed', error));
+        return { kind: 'alarmDeleted' };
+      default: {
+        const _exhaustive: never = effect;
+        return _exhaustive;
       }
     }
   }
 }
 
+export { RoomDidNotSettleError } from './room-machine';
 export {
   BroadcastMessage,
   type BroadcastMessageOptions,

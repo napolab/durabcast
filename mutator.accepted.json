@@ -1,0 +1,22 @@
+{
+  "1e3lpc9jcsf": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:270:16 { const _exhaustive: never = room; return _exhaustive; } -> {}"
+  },
+  "1i1037moujl": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:114:14 { const _exhaustive: never = cause.kind; return _exhaustive… -> {}"
+  },
+  "1r5olugl0m0": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:231:16 { const _exhaustive: never = event; return _exhaustive; } -> {}"
+  },
+  "hss3pqqlfc": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:244:16 { const _exhaustive: never = room; return _exhaustive; } -> {}"
+  },
+  "tlim56n2i8": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:186:16 { const _exhaustive: never = event; return _exhaustive; } -> {}"
+  }
+}
