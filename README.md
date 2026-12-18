@@ -411,7 +411,7 @@ A socket is idle (stale) when it has not sent the `requestResponsePair` ping (se
 | How long a stale socket stays open | At most `timeout + interval`. | Until the next event in the room, with no upper bound in a quiet room. |
 | Can a stale socket receive a message? | Yes, until the next alarm closes it. | No: it is closed before the delivery. |
 | `interval` | Used | Ignored |
-| Your own `alarm()` | Shares the single alarm with the library. | Left alone: the library neither sets nor deletes the alarm. |
+| Your own `alarm()` | Shares the single alarm with the library: it sets one when none is scheduled and re-arms it while sockets are open. It never deletes an alarm, also not when the room empties, so an alarm you set survives; the next `alarm()` on an empty room does not re-arm. | Left alone: the library neither sets nor deletes the alarm. |
 
 Pick `'lazy'` when the cost of keeping a room awake matters more than closing idle sockets promptly. This is the case, for example, for rooms with many long-lived viewers who rarely receive messages. With `'alarm'`, a longer `interval` reduces the wake-ups but keeps stale sockets open for longer.
 

@@ -223,9 +223,6 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
           .setAlarm(effect.at)
           .catch((error: unknown) => console.error('durabcast: setAlarm failed', error));
         return { kind: 'alarmSet', at: effect.at };
-      case 'deleteAlarm':
-        this.ctx.storage.deleteAlarm().catch((error: unknown) => console.error('durabcast: deleteAlarm failed', error));
-        return { kind: 'alarmDeleted' };
       default: {
         const _exhaustive: never = effect;
         return _exhaustive;

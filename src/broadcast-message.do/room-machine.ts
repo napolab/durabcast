@@ -73,15 +73,13 @@ export type RoomEvent<S> =
   | { readonly kind: 'errored'; readonly socket: S }
   | { readonly kind: 'closeDone'; readonly socket: S }
   | { readonly kind: 'alarmFired' }
-  | { readonly kind: 'alarmSet'; readonly at: number }
-  | { readonly kind: 'alarmDeleted' };
+  | { readonly kind: 'alarmSet'; readonly at: number };
 
 export type RoomEffect<S> =
   | { readonly kind: 'close'; readonly socket: S; readonly code: number; readonly reason: string }
   | { readonly kind: 'greet'; readonly socket: S } // call onConnect (#26)
   | { readonly kind: 'send'; readonly socket: S; readonly data: Data }
-  | { readonly kind: 'setAlarm'; readonly at: number }
-  | { readonly kind: 'deleteAlarm' };
+  | { readonly kind: 'setAlarm'; readonly at: number };
 
 // what survives hibernation, read by the driver on every event
 export type Snapshot<S> = {
@@ -251,8 +249,6 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         );
       case 'alarmSet':
         return { ...room, alarm: { kind: 'armed', at: event.at } };
-      case 'alarmDeleted':
-        return { ...room, alarm: { kind: 'none' } };
       case 'peerClosed':
         return upsertClosing(room, [], [], event.socket, { kind: 'peer', code: event.code, reason: event.reason });
       case 'errored':
@@ -348,8 +344,6 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
       }
       case 'alarmSet':
         return { ...room, alarm: { kind: 'armed', at: event.at } };
-      case 'alarmDeleted':
-        return { ...room, alarm: { kind: 'none' } };
       default: {
         const _exhaustive: never = event;
         return _exhaustive;
@@ -372,8 +366,11 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
 
   const fx = (room: Room<S>): readonly RoomEffect<S>[] => {
     switch (room.kind) {
+      // An empty room never touches the alarm: it may be a subclass's own, and a sync handler
+      // only knows it as 'unknown'. As on main, the next alarm() finds the room empty and does
+      // not re-arm, so an empty room wakes at most once.
       case 'idle':
-        return autoClose.kind === 'alarm' && room.alarm.kind !== 'none' ? [{ kind: 'deleteAlarm' }] : [];
+        return [];
       case 'live': {
         const closes = room.conns.flatMap((conn): RoomEffect<S>[] =>
           conn.phase.kind === 'closing'
@@ -411,16 +408,15 @@ export class RoomDidNotSettleError extends Error {
 
 // The driver loop: run the first pending effect, feed its completion event back, until `fx`
 // is empty. Every completion event removes its own effect. It adds none, except that
-// `sendFailed` swaps its `send` for one `close` of that socket (#24), `greetFailed` swaps its
-// `greet` for one `close` (#26), and a room emptied by
-// `closeDone` may then owe one `deleteAlarm`. So a room settles within
-// `2 * fx(room).length + 1` steps (see the "settles" table tests); the bound, sized to the
-// room, only turns a modelling bug into an error.
+// `sendFailed` swaps its `send` for one `close` of that socket (#24) and `greetFailed` swaps
+// its `greet` for one `close` (#26). So a room settles within `2 * fx(room).length` steps
+// (see the "settles" table tests); the bound, sized to the room, only turns a modelling bug
+// into an error.
 export const settle = <S>(
   room: Room<S>,
   machine: RoomMachine<S>,
   run: (effect: RoomEffect<S>) => RoomEvent<S>,
-  maxSteps = 2 * machine.fx(room).length + 1,
+  maxSteps = 2 * machine.fx(room).length,
 ): Room<S> => {
   let current = room;
   for (let step = 0; ; step++) {

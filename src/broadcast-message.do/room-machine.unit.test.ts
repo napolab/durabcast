@@ -88,8 +88,6 @@ const complete = (effect: RoomEffect<S>): RoomEvent<S> => {
       return { kind: 'sent', socket: effect.socket };
     case 'setAlarm':
       return { kind: 'alarmSet', at: effect.at };
-    case 'deleteAlarm':
-      return { kind: 'alarmDeleted' };
     default: {
       const _exhaustive: never = effect;
       return _exhaustive;
@@ -320,12 +318,6 @@ const rows: Row[] = [
     from: idle(NONE, 3),
     event: { kind: 'alarmSet', at: 9 },
     expected: idle(armed(9), 3),
-  },
-  {
-    name: 'idle + alarmDeleted → none',
-    from: idle(UNKNOWN, 3),
-    event: { kind: 'alarmDeleted' },
-    expected: idle(NONE, 3),
   },
 
   // ---- live: connected
@@ -577,12 +569,6 @@ const rows: Row[] = [
     event: { kind: 'alarmSet', at: 9 },
     expected: live([open('a')], [to('a', '1')], armed(9)),
   },
-  {
-    name: 'live + alarmDeleted → none',
-    from: live([open('a')], [], armed(9)),
-    event: { kind: 'alarmDeleted' },
-    expected: live([open('a')], [], NONE),
-  },
 
   // ---- lazy strategy (#23): at now = 100 with timeout 60, lastSeenAt 40 is stale and 41 is not.
   // A stale open conn is closed (1000 "idle timeout") before anything is enqueued.
@@ -763,8 +749,10 @@ describe('transition', () => {
 describe('fx', () => {
   it.each<{ name: string; config?: RoomConfig; room: Room<S>; expected: RoomEffect<S>[] }>([
     { name: 'idle, no alarm', room: idle(NONE), expected: [] },
-    { name: 'idle, armed → deleteAlarm', room: idle(armed(1)), expected: [{ kind: 'deleteAlarm' }] },
-    { name: 'idle, unknown → deleteAlarm', room: idle(UNKNOWN), expected: [{ kind: 'deleteAlarm' }] },
+    // An empty room never deletes the alarm: it may be a subclass's own (as on main, the next
+    // alarm() closes nothing and does not re-arm). Unknown is the case of every sync handler.
+    { name: 'idle, armed → nothing', room: idle(armed(1)), expected: [] },
+    { name: 'idle, unknown → nothing', room: idle(UNKNOWN), expected: [] },
     { name: 'idle, armed, autoClose off → nothing', config: offConfig, room: idle(armed(1)), expected: [] },
     {
       name: 'live: close, then send in outbox order, then setAlarm',
@@ -874,7 +862,7 @@ describe('settle (driver loop)', () => {
     const room = live([open('a')], [to('a', '1')], armed(1));
     const run = () => ({ kind: 'alarmFired' }) as const;
     expect(() => settle(room, machine, run)).toThrow(RoomDidNotSettleError);
-    expect(() => settle(room, machine, run)).toThrow('room did not settle within 3 effects');
+    expect(() => settle(room, machine, run)).toThrow('room did not settle within 2 effects');
     expect(new RoomDidNotSettleError(1).name).toBe('RoomDidNotSettleError');
   });
 });
@@ -898,7 +886,7 @@ describe('settle scales with the room', () => {
     // settle is O(n²) (plan §5.1): about 1.6 s here, more under mutator's instrumentation
   }, 60_000);
 
-  it('by default allows one step per pending effect plus the deleteAlarm of a room that empties', () => {
+  it('by default allows one step per pending effect, and a room that empties keeps its alarm', () => {
     const machine = createRoomMachine<S>(alarmConfig);
     const room = live([stale('a'), stale('b')], [], armed(1));
     const ran: RoomEffect<S>['kind'][] = [];
@@ -906,8 +894,8 @@ describe('settle scales with the room', () => {
       ran.push(effect.kind);
       return complete(effect);
     });
-    expect(ran).toEqual(['close', 'close', 'deleteAlarm']);
-    expect(settled).toEqual(idle(NONE));
+    expect(ran).toEqual(['close', 'close']);
+    expect(settled).toEqual(idle(armed(1)));
   });
 
   // A failed send swaps itself for a close (#24), so each send may cost two steps.
@@ -915,14 +903,14 @@ describe('settle scales with the room', () => {
     {
       name: 'the only send fails and the room empties',
       room: live([open('a')], [to('a', '1')], UNKNOWN),
-      expected: ['send', 'close', 'deleteAlarm'],
+      expected: ['send', 'close'],
     },
     {
       name: 'every send fails and the room empties',
       room: live([open('a'), open('b')], [to('a', '1'), to('b', '2')], UNKNOWN),
-      expected: ['send', 'close', 'send', 'close', 'deleteAlarm'],
+      expected: ['send', 'close', 'send', 'close'],
     },
-  ])('by default allows two steps per send plus the deleteAlarm: $name', ({ room, expected }) => {
+  ])('by default allows two steps per send: $name', ({ room, expected }) => {
     const machine = createRoomMachine<S>(alarmConfig);
     const ran: RoomEffect<S>['kind'][] = [];
     const settled = settle(room, machine, (effect) => {
@@ -930,7 +918,7 @@ describe('settle scales with the room', () => {
       return failSends(effect);
     });
     expect(ran).toEqual(expected);
-    expect(settled).toEqual(idle(NONE));
+    expect(settled).toEqual(idle(UNKNOWN));
   });
 
   // A throwing onConnect swaps its greet for a close (#26), like a failed send.
@@ -943,12 +931,13 @@ describe('settle scales with the room', () => {
       settled: live([open('a', 100, 'ua')], [], armed(130), 100),
     },
     {
-      // greet + close + deleteAlarm: exactly the default bound 2 * fx.length + 1 (fx = [greet])
+      // greet + close: exactly the default bound 2 * fx.length (fx = [greet]); the alarm,
+      // possibly a subclass's own, is kept
       name: 'onConnect throws on an armed room that then empties',
       from: idle(armed(1), 100),
       run: failGreets,
-      expected: ['greet', 'close', 'deleteAlarm'],
-      settled: idle(NONE, 100),
+      expected: ['greet', 'close'],
+      settled: idle(armed(1), 100),
     },
   ])('connected on an idle room runs: $name', ({ from, run, expected, settled }) => {
     const machine = createRoomMachine<S>(alarmConfig);

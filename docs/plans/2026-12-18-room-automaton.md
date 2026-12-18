@@ -7,6 +7,16 @@ This plan rewrites `BroadcastMessage` so that the room is a finite automaton: a 
 The issues #22–#26 then each become a few rows in the transition table plus an option.
 #27 (tooling) comes first because mutation testing needs vitest 5.
 
+> **Amendment (review).** The room no longer deletes the alarm: `fx(idle)` is `[]`, and the
+> `deleteAlarm` effect and `alarmDeleted` event are gone. Every sync handler only knows the
+> alarm as `unknown`, so deleting on `idle` removed a subclass's alarm on a broadcast to an
+> empty room. As on `main`, the next `alarm()` on an empty room closes nothing and does not
+> re-arm. The settle bound is `2 * fx(room).length`. In the spec, `noAlarmWhenEmpty` /
+> `bugAlarm` are replaced by `syncLeavesAlarm` / `bugDeleteAlarm` and `noRearmWhenEmpty` /
+> `bugRearm`, the bug flags became one `BUG` constant, and `peerClosesAnswered`,
+> `failedSendClosed` and `greetFailureCloses` were added. The sections below keep the
+> original plan.
+
 ## 1. Design rules (apply to every task)
 
 - **State is a discriminated union.** `transition(state, event) => state` is pure and

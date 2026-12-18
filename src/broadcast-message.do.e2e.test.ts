@@ -557,7 +557,9 @@ describe('BroadcastMessage room state is rebuilt per event (#25)', () => {
     });
   });
 
-  it('deletes the alarm when the last socket is closed by its peer', async () => {
+  // As on main, the room never deletes the alarm: it may be a subclass's own. The next alarm()
+  // finds the room empty and does not re-arm, so an empty room wakes at most once.
+  it('keeps the alarm when the last socket is closed by its peer, and alarm() then does not re-arm', async () => {
     const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
     const client = await connect(stub, 'user1');
     const armed = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
@@ -566,8 +568,32 @@ describe('BroadcastMessage room state is rebuilt per event (#25)', () => {
     client.close(1000, 'bye');
 
     await vi.waitFor(async () => {
-      const alarm = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
-      expect(alarm).toBeNull();
+      const count = await runInDurableObject(stub, (_instance, state) => state.getWebSockets().length);
+      expect(count).toBe(0);
+    });
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBe(armed);
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await state.storage.deleteAlarm(); // what the runtime does before it calls alarm()
+      await instance.alarm();
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("a broadcast to an empty room leaves a subclass's alarm alone", async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const at = Date.now() + 3_600_000;
+      await state.storage.setAlarm(at);
+      vi.spyOn(state.storage, 'deleteAlarm');
+      vi.spyOn(state.storage, 'setAlarm');
+
+      instance.broadcast('nobody');
+
+      expect(state.storage.deleteAlarm).not.toHaveBeenCalled();
+      expect(state.storage.setAlarm).not.toHaveBeenCalled();
+      expect(await state.storage.getAlarm()).toBe(at);
     });
   });
 
@@ -711,7 +737,7 @@ describe('BroadcastMessage socket failures (#24)', () => {
 
       expect(server.close).toHaveBeenCalledTimes(1);
       expect(server.close).toHaveBeenCalledWith(1011, 'internal error');
-      expect(state.storage.deleteAlarm).toHaveBeenCalled();
+      expect(state.storage.deleteAlarm).not.toHaveBeenCalled();
     });
   });
 
