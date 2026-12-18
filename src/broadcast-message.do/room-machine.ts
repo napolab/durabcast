@@ -38,11 +38,12 @@ export class IdempotencyKeyConflictError extends Error {
   }
 }
 
-// True for an IdempotencyKeyConflictError, in the object or as it arrives over RPC (a plain
-// Error whose message starts with the class name: RPC does not keep custom error classes).
+// True for an IdempotencyKeyConflictError, in the object or as it arrives over RPC: a plain
+// Error whose message starts with the class name (RPC keeps neither the class nor, as of this
+// writing, the name; a kept name is recognised too).
 export const isIdempotencyKeyConflict = (error: unknown): boolean =>
-  error instanceof IdempotencyKeyConflictError ||
-  (error instanceof Error && error.message.startsWith('IdempotencyKeyConflictError: '));
+  error instanceof Error &&
+  (error.name === 'IdempotencyKeyConflictError' || error.message.startsWith('IdempotencyKeyConflictError: '));
 
 // broadcast's entry check, before any I/O: a longer key would let the stored list outgrow the
 // storage value limit, and the put (not awaited) would then fail with only a log line.

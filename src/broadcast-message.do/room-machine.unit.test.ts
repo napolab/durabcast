@@ -1716,6 +1716,11 @@ describe('idempotency key length', () => {
       error: new Error(`IdempotencyKeyConflictError: ${new IdempotencyKeyConflictError('k').message}`),
       expected: true,
     },
+    {
+      name: 'an Error named after it (should RPC keep the name)',
+      error: Object.assign(new Error('x'), { name: 'IdempotencyKeyConflictError' }),
+      expected: true,
+    },
     { name: 'another Error', error: new Error('boom'), expected: false },
     {
       name: 'the name elsewhere in the message',

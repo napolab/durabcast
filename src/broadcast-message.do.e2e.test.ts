@@ -1315,6 +1315,34 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
     client.close();
   });
 
+  // The finding's race: separate calls with the same key and different messages. The digest is
+  // awaited before the storage read, and the read and the dispatch are one step (input gate),
+  // so exactly one is delivered and stored; every other one is refused, none is lost silently.
+  it('concurrent RPC calls with the same key and different messages: one delivered, the rest rejected', async () => {
+    const stub = env.BROADCAST_MESSAGE.getByName(`race-${crypto.randomUUID()}`);
+    const { client, received } = await connect(stub, 'user1');
+    const rpc = stub as unknown as Rpc;
+    const messages = ['m0', 'm1', 'm2'];
+
+    const results = await Promise.allSettled(
+      messages.map((message) => rpc.broadcast(message, { idempotencyKey: 'k' })),
+    );
+    await rpc.broadcast('done');
+
+    const delivered = messages.filter((_, i) => results[i]?.status === 'fulfilled');
+    const rejected = results.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
+    expect(delivered).toHaveLength(1);
+    expect(rejected).toHaveLength(2);
+    expect(rejected.every(isIdempotencyKeyConflict)).toBe(true);
+    await vi.waitFor(() => expect(received).toEqual([...delivered, 'done']));
+    await runInDurableObject(stub, async (_instance, state) => {
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual([
+        { key: 'k', digest: await messageDigest(delivered[0] ?? '') },
+      ]);
+    });
+    client.close();
+  });
+
   // Inside the object, calls started in the same turn all read the keys before any of them
   // writes, so they are not deduplicated (and different keys can overwrite each other). The
   // README tells in-object callers to await each keyed broadcast. Pinned so that a fix shows.

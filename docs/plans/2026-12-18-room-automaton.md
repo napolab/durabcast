@@ -518,6 +518,58 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   and the keys silently stopped being remembered. The example Worker answers 400 to a longer
   `Idempotency-Key` header.
 
+## 5.8 Security fix: idempotency key conflicts
+
+Finding (medium, authorization): the example Worker passed the client's `Idempotency-Key`
+header as the key, and the room dropped any repeat of a key silently, so a client could
+pre-claim a key and suppress a later, different broadcast (denial of delivery).
+
+- Each remembered key carries the SHA-256 digest of its message: `KeyEntry = string |
+  { key, digest }`, which is also the storage format (a plain string is a key stored before
+  digests). `RecentKeys.stored / unsaved` hold `entries`; `remember { entries }`.
+- `publishedOnce { data, target, key, digest }`: the driver computes the digest
+  (`message-digest.ts`, `crypto.subtle`, a one-byte tag `s` / `b` so text and binary with the
+  same bytes differ) **before** the storage read, so the read and the dispatch stay one
+  atomic step. `judge` gives `unread` (same room) | `fresh` (append, publish) | `duplicate`
+  (same key and digest: same room) | `conflict` (same key, another digest, or a legacy plain
+  key whose message is unknown).
+- A conflict adds the key to `refusals` (new field on both variants; `rebuild` starts it
+  empty) and nothing else: no sweep, no delivery, no write, so the first claim stays. `fx`
+  emits `refuse { key }` first (no I/O); its completion `refused { key }` removes the first
+  pending refusal of that key (`removesOnlyItsEffect`). `dispatch` returns the refused keys;
+  a keyed `broadcast` then logs (`console.warn`) and rejects with
+  `IdempotencyKeyConflictError` (`key`). Over RPC the error arrives as a plain `Error` whose
+  message starts with the class name; `isIdempotencyKeyConflict` recognises both.
+- Decision, legacy keys: a plain key stored by an earlier version is a conflict (loud), not a
+  duplicate (silent) and not fresh (a second delivery): its message cannot be shown to be the
+  same. A retry spanning the upgrade may see one rejection for a delivered message.
+- Decision, digest scope: the message only, not the target (`uid` / `excludes`).
+- Example Worker: `createWorker(authenticate)`. The key is
+  `scopedIdempotencyKey(principal, Idempotency-Key)` = SHA-256 of
+  `JSON.stringify([principal, requestId])` (no separator collision) when `authenticate`
+  returns a principal, `crypto.randomUUID()` otherwise (the default export has no
+  authentication, so the header is not used as a key). A conflict answers 409; a header over
+  128 characters still answers 400.
+- Size: 256 entries × (128 units × 2 bytes + 64-byte digest + 32 bytes object overhead) ≈
+  88 KiB, under the 128 KiB value limit (pinned as arithmetic, and e2e puts a full window of
+  128-unit non-Latin1 keys).
+- Spec: `Entry = { key, msg }` (`LEGACY_MSG = 0`), `MSGS = {1, 2}`, an initial legacy entry
+  chosen nondeterministically, `Refuse` / `Refused`, `refusals` in the room. Invariants
+  `suppressOnlyDuplicates` (a keyed broadcast neither published nor refused had its (key,
+  message) published before: ghost `everPublished`) and `conflictNeverSilent` (one not
+  published and not such a duplicate rejects its call). Bugs `keyOnly` and
+  `legacyDuplicate` violate the first; `swallowRefusal` (the driver resolves instead of
+  rejecting) violates the second but keeps the first (checked `ok`, so the two are
+  distinct). Witnesses `witnessConflictRefused`, `witnessLegacyRefused`. 33 verdicts, all as
+  expected (seed 1; earlier sample counts still suffice).
+- e2e: an RPC call that rejects inside the object makes workerd log an "uncaught exception"
+  line, but `vitest run` exits 0 (checked over three runs), unlike the synchronous throw of
+  §5.6. The race of the finding is pinned: three concurrent RPC calls with one key and
+  different messages deliver exactly one, reject two, and store the winner's digest.
+- Mutator: 100 % on the diff; `message-digest.ts` is included. Accepted: the `typeof entry
+  !== 'string'` guard in `judge` (2 equivalent mutants: a string's `.digest` is undefined)
+  and the new `never` defaults.
+
 ## 6. Open decisions for the user
 
 1. **`sessions`.** A deprecated getter (TS2610 for subclasses that redeclare it) or plain
