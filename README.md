@@ -704,6 +704,28 @@ class CustomBroadcastMessage extends BroadcastMessage {
 }
 ```
 
+## Contributing
+
+The room is a pure automaton (`src/broadcast-message.do/room-machine.ts`) driven by a thin Durable Object (`src/broadcast-message.do/index.ts`), modelled in Quint (`specs/room.qnt`). A change goes spec first, then tests, then code. Requirements: Node.js 24 (`.node-version`) and pnpm (`mise install` sets both up).
+
+```bash
+pnpm install
+
+pnpm lint                    # biome
+pnpm typecheck               # tsc --noEmit
+pnpm exec vitest run         # `unit` (Node, *.unit.test.ts) and `e2e` (workerd via @cloudflare/vitest-plugin, *.e2e.test.ts)
+pnpm build                   # tsup
+
+pnpm spec:check              # typecheck specs/room.qnt and run every simulation in specs/check.sh (Quint via npx)
+pnpm mutate                  # mutation testing of the diff against origin/main (@mizchi/mutator)
+```
+
+- `pnpm exec vitest run --project unit` runs only the unit tables; `pnpm test` starts watch mode.
+- `pnpm spec:check` prints one line per check: the correct models must keep their invariants (`ok`) and each bug model and witness must reach its violation. Add a `check` line to `specs/check.sh` for each new invariant or bug model. `SAMPLES=50000 pnpm spec:check` samples more traces.
+- `pnpm mutate` mutates the files listed in `mutator.config.json` (`include`) against the unit config (`vitest.unit.config.ts`). `room-machine.ts` is a critical region: every mutant there must be killed, or recorded as equivalent with `pnpm exec mutator accept <key> --reason "..."` (keys are in the `--reporter agent` output) and committed in `mutator.accepted.json`. Add `--reporter html` for a browsable report under `.mutator/report`.
+
+The `Verify` workflow runs the same mutation gate on every pull request's diff (the report is uploaded as the `mutation-report` artifact) and `pnpm spec:check`.
+
 ## License
 
 MIT License. See [LICENSE](./LICENSE) for more information.
