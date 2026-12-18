@@ -474,6 +474,10 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   `bugNoRemember` (`onceDelivered`) and `bugWipeKeys` (`syncLeavesKeys`); witnesses
   `witnessDuplicateSuppressed` and `witnessKeyEvicted`. `witnessLazyUnbounded` now needs about
   19 000 samples at seed 1, so `check.sh` runs it with 40 000. 25 verdicts, all as expected.
+- Limitation (pinned in e2e, documented in README): keyed broadcasts started in the same turn
+  inside the object all read the keys before either writes, so they are not deduplicated (and
+  different keys can overwrite each other). Concurrent RPC calls are deduplicated (e2e), because
+  each is its own event behind the input gate. The spec models only separate events.
 - Mutator: 100 % on the diff (466 killed, 1 timeout, 6 accepted). `acceptKey` is a conditional
   rather than a switch: with a switch, `case 'unknown'` → `case ''` was an equivalent mutant (the
   `never` default returns the same value).

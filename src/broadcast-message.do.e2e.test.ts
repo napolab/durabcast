@@ -1246,6 +1246,17 @@ describe('BroadcastMessage driver survives RoomDidNotSettleError', () => {
   });
 });
 
+// Type-level pin: broadcast now returns void | Promise<void>, and a void override (the README
+// pattern before idempotency keys) still compiles.
+class VoidOverrideRoom extends BroadcastMessage {
+  broadcast(message: string | ArrayBuffer): void {
+    super.broadcast(message);
+  }
+}
+it('a void broadcast override compiles and is its own function (not marked by the base)', () => {
+  expect(VoidOverrideRoom.prototype.broadcast).not.toBe(BroadcastMessage.prototype.broadcast);
+});
+
 // Automatic retries: the runtime may run a retryable() broadcast again after a dropped
 // connection. With an idempotencyKey the room delivers once per key (the recent keys live in
 // ctx.storage); without one a retry delivers again (at-least-once).
@@ -1281,6 +1292,40 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
       for (const idempotencyKey of keys) await instance.broadcast('hello', { idempotencyKey });
 
       expect(server.send).toHaveBeenCalledTimes(sends);
+    });
+  });
+
+  // Separate events (RPC calls, a retry racing its original): the storage read holds the
+  // input gate, so each call reads the keys the previous one wrote.
+  it('concurrent RPC calls with the same key deliver once', async () => {
+    const stub = env.BROADCAST_MESSAGE.getByName(`race-${crypto.randomUUID()}`);
+    const { client, received } = await connect(stub, 'user1');
+    const rpc = stub as unknown as Rpc;
+
+    await Promise.all([1, 2, 3].map(() => rpc.broadcast('once', { idempotencyKey: 'k' })));
+    await rpc.broadcast('done');
+
+    await vi.waitFor(() => expect(received).toEqual(['once', 'done']));
+    client.close();
+  });
+
+  // Inside the object, calls started in the same turn all read the keys before any of them
+  // writes, so they are not deduplicated (and different keys can overwrite each other). The
+  // README tells in-object callers to await each keyed broadcast. Pinned so that a fix shows.
+  it('keyed broadcasts started in the same turn inside the object are not deduplicated', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+
+      await Promise.all([
+        instance.broadcast('hello', { idempotencyKey: 'k' }),
+        instance.broadcast('hello', { idempotencyKey: 'k' }),
+      ]);
+
+      expect(server.send).toHaveBeenCalledTimes(2);
     });
   });
 
