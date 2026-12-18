@@ -29,9 +29,15 @@
 //   CLIENT_MODE    "relay" | "ignore"          option clientMessages (#22)
 //   STRATEGY       "alarm" | "lazy"            option autoCloseStrategy (#23)
 //   AUTO_CLOSE     bool                        option autoClose
-//   LEGACY_RELAY   bug: relay even in ignore mode               (pre-#22 code)
-//   ABORT_ON_THROW bug: a throwing send aborts the broadcast    (pre-#24 code)
-//   KEEP_ALARM     bug: alarm not cleared when the room empties (pre-#23/#25 code)
+//   BUG            "none" on correct instances, or the one bug a bug instance reproduces:
+//     "legacyRelay"         relay even in ignore mode                    (pre-#22 code)
+//     "abortOnThrow"        a throwing send aborts the broadcast         (pre-#24 code)
+//     "noCloseReply"        a peer close / webSocketError is not answered (pre-#24 code)
+//     "noCloseOnFail"       a failed send does not close that socket     (pre-#24 code)
+//     "noCloseOnGreetFail"  a throwing / rejecting onConnect keeps the socket open (#26)
+//     "deleteOnIdle"        an empty room deletes the alarm, also from a sync handler
+//                           that only knows it as Unknown (deletes a subclass's alarm)
+//     "rearmEmpty"          an alarm firing on an empty room re-arms (wakes forever)
 //
 // Invariants (must hold on every correct* instance)
 //   ignoreNoClientFrames  in ignore mode no client frame is ever sent to anyone
@@ -39,8 +45,15 @@
 //                         targeted open sockets of the same handler step
 //   noSendToClosed        every send attempt targets a socket the runtime has open
 //                         and whose close/error the room has not already handled
-//   noAlarmWhenEmpty      quiescent (no runtime event pending) and no open socket
-//                         => no alarm stored
+//   peerClosesAnswered    quiescent => no socket left peer-closing or errored: every
+//                         webSocketClose is replied to and webSocketError closes (#24)
+//   failedSendClosed      a socket whose send failed is closed in the same step (#24)
+//   greetFailureCloses    quiescent => no socket whose onConnect threw or rejected is
+//                         still open (#26)
+//   syncLeavesAlarm       a handler that only knows the alarm as Unknown (broadcast,
+//                         webSocketMessage / Close / Error) never sets or deletes it
+//   noRearmWhenEmpty      alarm() never leaves an alarm stored when no socket is open:
+//                         an empty room wakes at most once (the alarm is never deleted)
 //   staleBound            alarm strategy + autoClose: an open socket is never idle
 //                         longer than TIMEOUT + INTERVAL (alarm fires on time)
 //   staleNeverReceives    lazy strategy + autoClose: no send to a stale socket
@@ -68,7 +81,11 @@
 //   # must be violated (bug instances reproduce the legacy code):
 //   ... --main=bugRelay --invariant=ignoreNoClientFrames
 //   ... --main=bugSend  --invariant=failedSendNoStarve
-//   ... --main=bugAlarm --invariant=noAlarmWhenEmpty
+//   ... --main=bugDeleteAlarm  --invariant=syncLeavesAlarm
+//   ... --main=bugRearm        --invariant=noRearmWhenEmpty
+//   ... --main=bugCloseReply   --invariant=peerClosesAnswered
+//   ... --main=bugSendNoClose  --invariant=failedSendClosed
+//   ... --main=bugGreetNoClose --invariant=greetFailureCloses
 //   # witnesses (must be violated):
 //   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale|witnessLateGreetFailure>
 //   ... --main=correctIgnoreLazy --invariant=<witnessStaleClosed|witnessLazyUnbounded>
@@ -82,9 +99,8 @@ module room {
   const CLIENT_MODE: str
   const STRATEGY: str
   const AUTO_CLOSE: bool
-  const LEGACY_RELAY: bool
-  const ABORT_ON_THROW: bool
-  const KEEP_ALARM: bool
+  // "none" on correct instances; otherwise the one bug the instance reproduces (see header)
+  const BUG: str
 
   pure val SOCKETS = Set(1, 2, 3)
   pure val TIMEOUT = 3
@@ -94,15 +110,16 @@ module room {
 
   pure val MANAGE_ALARM = AUTO_CLOSE and STRATEGY == "alarm"
   pure val LAZY_SWEEP = AUTO_CLOSE and STRATEGY == "lazy"
-  pure val RELAYS = CLIENT_MODE == "relay" or LEGACY_RELAY
+  pure val RELAYS = CLIENT_MODE == "relay" or BUG == "legacyRelay"
 
   pure def max(a: int, b: int): int = if (a > b) a else b
 
   // ---------------------------------------------------------------- room (pure)
 
   // Unknown: a synchronous handler (broadcast / webSocketMessage / webSocketClose /
-  // webSocketError) cannot await storage.getAlarm(); it never sets an alarm and
-  // deletes on Idle (deleting an absent alarm is harmless).
+  // webSocketError) cannot await storage.getAlarm(); it never sets an alarm. No handler
+  // ever deletes the alarm: it may be a subclass's own (as on main, an alarm firing on an
+  // empty room closes nothing and does not re-arm).
   type Alarm = NoAlarm | Armed(int) | Unknown
   type CloseReason = PeerClose | Fault | Stale
   type ConnPhase = Greeting | Open | Closing(CloseReason)
@@ -125,8 +142,9 @@ module room {
     | CloseDone(int)
     | AlarmFired
     | AlarmSet(int)
-    | AlarmDeleted
+    | AlarmDeleted // bug "deleteOnIdle" only
 
+  // DeleteAlarm: bug "deleteOnIdle" only
   type Effect = Close(int) | Greet(int) | Send(Delivery) | SetAlarm(int) | DeleteAlarm
 
   pure def emptyOutbox: List[Delivery] = List()
@@ -192,7 +210,9 @@ module room {
       | Connected(s) => sweep({ ...v, conns: v.conns.put(s, { phase: Greeting, lastSeen: v.now }) })
       | Greeted(s) => setPhaseIf(v, s, Greeting, Open)
       // sync throw (phase Greeting) or a later rejection of onConnect's promise (phase Open)
-      | GreetFailed(s) => setPhaseIf(setPhaseIf(v, s, Greeting, Closing(Fault)), s, Open, Closing(Fault))
+      | GreetFailed(s) =>
+          if (BUG == "noCloseOnGreetFail") setPhaseIf(v, s, Greeting, Open)
+          else setPhaseIf(setPhaseIf(v, s, Greeting, Closing(Fault)), s, Open, Closing(Fault))
       | Published(target) => {
           val sv = sweep(v)
           enqueue(sv, openIds(sv).intersect(target), Server)
@@ -203,9 +223,10 @@ module room {
         }
       | Sent(s) => { ...v, outbox: removeFirst(v.outbox, s) }
       | SendFailed(s) =>
-          if (v.conns.keys().contains(s)) markClosing(v, Set(s), Fault) else v
-      | PeerClosed(s) => upsertClosing(v, s, PeerClose)
-      | Errored(s) => upsertClosing(v, s, Fault)
+          if (BUG == "noCloseOnFail") { ...v, outbox: removeFirst(v.outbox, s) }
+          else if (v.conns.keys().contains(s)) markClosing(v, Set(s), Fault) else v
+      | PeerClosed(s) => if (BUG == "noCloseReply") drop(v, s) else upsertClosing(v, s, PeerClose)
+      | Errored(s) => if (BUG == "noCloseReply") drop(v, s) else upsertClosing(v, s, Fault)
       | CloseDone(s) => drop(v, s)
       | AlarmFired =>
           if (MANAGE_ALARM) markClosing(v, ids(v, c => isOpen(c) and isStale(c, v.now)), Stale) else v
@@ -215,8 +236,12 @@ module room {
   }
 
   pure def fx(r: Room): List[Effect] = match r {
+    // an empty room never touches the alarm; the bugs: delete it (the reviewed regression),
+    // or re-arm it when the alarm fires on an empty room
     | Idle(x) =>
-        if (MANAGE_ALARM and not(KEEP_ALARM) and x.alarm != NoAlarm) [DeleteAlarm] else List()
+        if (MANAGE_ALARM and BUG == "deleteOnIdle" and x.alarm != NoAlarm) [DeleteAlarm]
+        else if (MANAGE_ALARM and BUG == "rearmEmpty" and x.alarm == NoAlarm) [SetAlarm(x.now + INTERVAL)]
+        else List()
     | Live(v) => {
         val closes = ids(v, isClosing).fold(List(), (l, s) => l.append(Close(s)))
         val greets = ids(v, c => c.phase == Greeting).fold(List(), (l, s) => l.append(Greet(s)))
@@ -251,6 +276,9 @@ module room {
   var alarmWakes: int
   var wokeWithSockets: bool
   var unsettled: bool
+  var greetFailedSocks: Set[int]    // sockets whose onConnect threw or rejected
+  var syncChangedAlarm: bool        // a handler that only knows the alarm as Unknown changed it
+  var rearmedEmpty: bool            // alarm() left an alarm stored with no open socket
 
   pure def lastSeenOf(k: RtSock): int = max(k.connectedAt, k.lastPong)
 
@@ -267,7 +295,7 @@ module room {
     room: Room, sk: int -> RtSock, alarm: Alarm,
     attempts: List[Attempt], handled: Set[int],
     targets: Set[int], failed: Set[int], got: Set[int], closedStale: Set[int],
-    later: Set[RtEvent],
+    later: Set[RtEvent], greetFailed: Set[int],
   }
 
   pure def setRt(sk: int -> RtSock, s: int, p: RtPhase): int -> RtSock =
@@ -299,7 +327,9 @@ module room {
       }
     // onConnect is called, not awaited: a sync throw fails now, a rejection later
     | Greet(s) =>
-        if (failing.contains(s)) { ...w, room: transition(w.room, GreetFailed(s)) }
+        if (failing.contains(s)) {
+          ...w, room: transition(w.room, GreetFailed(s)), greetFailed: w.greetFailed.union(Set(s)),
+        }
         else {
           ...w,
           room: transition(w.room, Greeted(s)),
@@ -314,7 +344,7 @@ module room {
         if (ok) { ...w1, got: w1.got.union(Set(d.to)), room: transition(w1.room, Sent(d.to)) }
         else {
           val r1 = transition(w1.room, SendFailed(d.to))
-          val r2 = if (ABORT_ON_THROW) toRoom({ ...view(r1), outbox: emptyOutbox }) else r1
+          val r2 = if (BUG == "abortOnThrow") toRoom({ ...view(r1), outbox: emptyOutbox }) else r1
           { ...w1, failed: w1.failed.union(Set(d.to)), room: r2 }
         }
       }
@@ -344,9 +374,14 @@ module room {
         | _ => handled
       },
       targets: targetsOf(r1), failed: Set(), got: Set(), closedStale: closedStale, later: Set(),
+      greetFailed: match ev {
+        | GreetFailed(s) => greetFailedSocks.union(Set(s))
+        | _ => greetFailedSocks
+      },
     }
     val w = settle(w0, failing, Set(), now)
     val openNow = sockets.keys().filter(s => sockets.get(s).phase == RtOpen)
+    val openAfter = w.sk.keys().filter(s => w.sk.get(s).phase == RtOpen)
     all {
       sockets' = w.sk,
       storedAlarm' = w.alarm,
@@ -359,8 +394,11 @@ module room {
       unsettled' = (unsettled or fx(w.room).length() > 0),
       alarmWakes' = if (isAlarm) alarmWakes + 1 else alarmWakes,
       wokeWithSockets' = (wokeWithSockets or (not(awake) and openNow.size() > 0)),
+      greetFailedSocks' = w.greetFailed,
+      syncChangedAlarm' = (syncChangedAlarm or (alarmBefore == Unknown and w.alarm != storedAlarm)),
+      rearmedEmpty' = (rearmedEmpty or (isAlarm and w.alarm != NoAlarm and openAfter.size() == 0)),
       awake' = true,
-      mem' = w.sk.keys().filter(s => w.sk.get(s).phase == RtOpen),
+      mem' = openAfter,
     }
   }
 
@@ -368,6 +406,7 @@ module room {
     attempts' = attempts, handled' = handled, stepTargets' = Set(), stepFailed' = Set(),
     stepGot' = Set(), closedStale' = closedStale, alarmWakes' = alarmWakes,
     wokeWithSockets' = wokeWithSockets, unsettled' = unsettled,
+    greetFailedSocks' = greetFailedSocks, syncChangedAlarm' = syncChangedAlarm, rearmedEmpty' = rearmedEmpty,
   }
 
   // ---------------------------------------------------------------- actions
@@ -381,7 +420,8 @@ module room {
     // the handler sees the freshly accepted socket
     val r1 = transition(rebuild(sk1, storedAlarm, now), Connected(s))
     val w = settle({ room: r1, sk: sk1, alarm: storedAlarm, attempts: attempts, handled: handled,
-                     targets: Set(), failed: Set(), got: Set(), closedStale: closedStale, later: Set() },
+                     targets: Set(), failed: Set(), got: Set(), closedStale: closedStale, later: Set(),
+                     greetFailed: greetFailedSocks },
                    failing, rejecting, now)
     all {
       sockets.get(s).phase == RtUnused,
@@ -390,6 +430,9 @@ module room {
       unsettled' = (unsettled or fx(w.room).length() > 0),
       alarmWakes' = alarmWakes,
       wokeWithSockets' = (wokeWithSockets or (not(awake) and openSockets.size() > 0)),
+      greetFailedSocks' = w.greetFailed,
+      syncChangedAlarm' = syncChangedAlarm,
+      rearmedEmpty' = rearmedEmpty,
       awake' = true,
       mem' = w.sk.keys().filter(x => w.sk.get(x).phase == RtOpen),
       now' = now,
@@ -494,6 +537,9 @@ module room {
     alarmWakes' = 0,
     wokeWithSockets' = false,
     unsettled' = false,
+    greetFailedSocks' = Set(),
+    syncChangedAlarm' = false,
+    rearmedEmpty' = false,
   }
 
   action step = any {
@@ -512,8 +558,24 @@ module room {
 
   val noSendToClosed: bool = attempts.foldl(true, (ok, a) => ok and a.rtOpen and not(a.handled))
 
-  val noAlarmWhenEmpty: bool =
-    (pending.size() == 0 and openSockets.size() == 0) implies storedAlarm == NoAlarm
+  // #24: a peer close and a webSocketError are answered with a close (reply / 1011)
+  val peerClosesAnswered: bool =
+    pending.size() == 0 implies
+      SOCKETS.forall(s => sockets.get(s).phase != RtPeerClosing and sockets.get(s).phase != RtErrored)
+
+  // #24: a socket whose send failed is closed (1011) in the same handler step
+  val failedSendClosed: bool = stepFailed.forall(s => sockets.get(s).phase != RtOpen)
+
+  // #26: a socket whose onConnect threw or rejected is closed once that event is handled
+  val greetFailureCloses: bool =
+    pending.size() == 0 implies greetFailedSocks.intersect(openSockets).size() == 0
+
+  // a handler that only knows the alarm as Unknown (every sync handler) neither sets nor
+  // deletes it: a subclass's alarm survives a broadcast to an empty room or the last close
+  val syncLeavesAlarm: bool = not(syncChangedAlarm)
+
+  // an alarm firing on an empty room does not re-arm: an empty room wakes at most once
+  val noRearmWhenEmpty: bool = not(rearmedEmpty)
 
   val staleBound: bool =
     MANAGE_ALARM implies openSockets.forall(s => now - lastSeenOf(sockets.get(s)) <= TIMEOUT + INTERVAL)
@@ -528,7 +590,11 @@ module room {
     ignoreNoClientFrames,
     failedSendNoStarve,
     noSendToClosed,
-    noAlarmWhenEmpty,
+    peerClosesAnswered,
+    failedSendClosed,
+    greetFailureCloses,
+    syncLeavesAlarm,
+    noRearmWhenEmpty,
     staleBound,
     staleNeverReceives,
     lazyNeverWakes,
@@ -548,31 +614,41 @@ module room {
 }
 
 module correctRelayAlarm {
-  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true,
-              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "none").*
 }
 
 module correctIgnoreLazy {
-  import room(CLIENT_MODE = "ignore", STRATEGY = "lazy", AUTO_CLOSE = true,
-              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+  import room(CLIENT_MODE = "ignore", STRATEGY = "lazy", AUTO_CLOSE = true, BUG = "none").*
 }
 
 module correctIgnoreOff {
-  import room(CLIENT_MODE = "ignore", STRATEGY = "alarm", AUTO_CLOSE = false,
-              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+  import room(CLIENT_MODE = "ignore", STRATEGY = "alarm", AUTO_CLOSE = false, BUG = "none").*
 }
 
 module bugRelay {
-  import room(CLIENT_MODE = "ignore", STRATEGY = "alarm", AUTO_CLOSE = true,
-              LEGACY_RELAY = true, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+  import room(CLIENT_MODE = "ignore", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "legacyRelay").*
 }
 
 module bugSend {
-  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true,
-              LEGACY_RELAY = false, ABORT_ON_THROW = true, KEEP_ALARM = false).*
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "abortOnThrow").*
 }
 
-module bugAlarm {
-  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true,
-              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = true).*
+module bugDeleteAlarm {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "deleteOnIdle").*
+}
+
+module bugRearm {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "rearmEmpty").*
+}
+
+module bugCloseReply {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "noCloseReply").*
+}
+
+module bugSendNoClose {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "noCloseOnFail").*
+}
+
+module bugGreetNoClose {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "noCloseOnGreetFail").*
 }

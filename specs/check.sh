@@ -20,7 +20,11 @@ check() { # expected main invariant
 for m in correctRelayAlarm correctIgnoreLazy correctIgnoreOff; do check ok "$m" safety; done
 check violation bugRelay ignoreNoClientFrames
 check violation bugSend failedSendNoStarve
-check violation bugAlarm noAlarmWhenEmpty
+check violation bugDeleteAlarm syncLeavesAlarm
+check violation bugRearm noRearmWhenEmpty
+check violation bugCloseReply peerClosesAnswered
+check violation bugSendNoClose failedSendClosed
+check violation bugGreetNoClose greetFailureCloses
 for w in witnessFailWithDelivery witnessStaleClosed witnessWakeWithSockets witnessClientRelayed witnessAlarmSendsToStale witnessLateGreetFailure; do
   check violation correctRelayAlarm "$w"
 done
