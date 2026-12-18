@@ -1,0 +1,323 @@
+# Room automaton: plan for #22–#27
+
+Branch: `feat/room-automaton`. Spec: `specs/room.qnt` (run with `pnpm spec:check`).
+
+This plan rewrites `BroadcastMessage` so that the room is a finite automaton: a pure
+`transition` / `fx` core with table tests, and a thin driver that maps effects onto `ctx`.
+The issues #22–#26 then each become a few rows in the transition table plus an option.
+#27 (tooling) comes first because mutation testing needs vitest 5.
+
+## 1. Design rules (apply to every task)
+
+- **State is a discriminated union.** `transition(state, event) => state` is pure and
+  exhaustive. It switches on `state.kind` and on `event.kind`, writes the never check inline
+  as `const _exhaustive: never = x`, and returns the same state explicitly for every pair it
+  does not handle.
+- **`fx(state) => Effect[]` alone decides behaviour.** Effects are data derived from the state
+  alone. An effect that must run once is encoded in the state: a delivery stays in `outbox`
+  until its `sent` / `sendFailed` event, a conn stays `closing` until `closeDone`, and so on.
+- **The DO holds no reducer-owned field.** Every handler rebuilds the room from
+  `ctx.getWebSockets()`, attachments, `ctx.getWebSocketAutoResponseTimestamp`,
+  `ctx.storage.getAlarm()` and `Date.now()`. It runs one event, then settles. The only
+  remaining fields are configuration (`options`) and the Hono `app`.
+- **The core is generic over an opaque socket handle `S`.** It has no `cloudflare:*` import,
+  no clock and no randomness: `now` comes from the snapshot, and a generated uid comes on the
+  event. Its tests are `*.unit.test.ts` (node project), so mutator never runs inside workerd.
+- **TDD.** Write the failing table rows first. Then:
+  - run `pnpm mutate` (mutator on the diff vs `origin/main`) and kill every survivor in
+    `room-machine.ts`, which is a critical region;
+  - run `pnpm spec:check` whenever the semantics of the machine change.
+
+## 2. The automaton
+
+### 2.1 Types (`src/broadcast-message.do/room-machine.ts`)
+
+```ts
+export type Data = string | ArrayBuffer;
+
+// configuration: derived from BroadcastMessageOptions on every event (options stay mutable)
+export type RoomConfig = {
+  readonly clientMessages: 'relay' | 'ignore';                       // #22
+  readonly autoClose:                                                 // #23
+    | { readonly kind: 'off' }
+    | { readonly kind: 'alarm'; readonly interval: number; readonly timeout: number }
+    | { readonly kind: 'lazy'; readonly timeout: number };
+};
+
+export type CloseCause =
+  | { readonly kind: 'peer'; readonly code: number; readonly reason: string } // reply (#24)
+  | { readonly kind: 'fault' }                                               // 1011
+  | { readonly kind: 'stale' };                                              // 1000 "idle timeout"
+
+export type ConnPhase =
+  | { readonly kind: 'greeting' }                 // onConnect pending (#26), run-once
+  | { readonly kind: 'open' }
+  | { readonly kind: 'closing'; readonly cause: CloseCause };
+
+export type Conn<S> = {
+  readonly socket: S;
+  readonly uid: string;
+  readonly lastSeenAt: number; // max(attachment.connectedAt, auto-response timestamp)
+  readonly phase: ConnPhase;
+};
+
+export type Delivery<S> = { readonly socket: S; readonly data: Data };
+
+// unknown: a synchronous handler cannot await storage.getAlarm() (see §2.4)
+export type Alarm =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'armed'; readonly at: number }
+  | { readonly kind: 'unknown' };
+
+export type Room<S> =
+  | { readonly kind: 'idle'; readonly now: number; readonly alarm: Alarm }
+  | {
+      readonly kind: 'live';
+      readonly now: number;
+      readonly alarm: Alarm;
+      readonly conns: readonly [Conn<S>, ...Conn<S>[]];
+      readonly outbox: readonly Delivery<S>[];
+    };
+
+export type Target<S> = { readonly uid: readonly string[]; readonly excludes: readonly S[] };
+
+export type RoomEvent<S> =
+  | { readonly kind: 'connected'; readonly socket: S; readonly uid: string }
+  | { readonly kind: 'greeted'; readonly socket: S }
+  | { readonly kind: 'greetFailed'; readonly socket: S }
+  | { readonly kind: 'published'; readonly data: Data; readonly target: Target<S> }
+  | { readonly kind: 'clientMessage'; readonly socket: S; readonly data: Data }
+  | { readonly kind: 'sent'; readonly socket: S }
+  | { readonly kind: 'sendFailed'; readonly socket: S }
+  | { readonly kind: 'peerClosed'; readonly socket: S; readonly code: number; readonly reason: string }
+  | { readonly kind: 'errored'; readonly socket: S }
+  | { readonly kind: 'closeDone'; readonly socket: S }
+  | { readonly kind: 'alarmFired' }
+  | { readonly kind: 'alarmSet'; readonly at: number }
+  | { readonly kind: 'alarmDeleted' };
+
+export type RoomEffect<S> =
+  | { readonly kind: 'close'; readonly socket: S; readonly code: number; readonly reason: string }
+  | { readonly kind: 'greet'; readonly socket: S }
+  | { readonly kind: 'send'; readonly socket: S; readonly data: Data }
+  | { readonly kind: 'setAlarm'; readonly at: number }
+  | { readonly kind: 'deleteAlarm' };
+
+// what survives hibernation, read by the driver
+export type Snapshot<S> = {
+  readonly now: number;
+  readonly alarm: number | null | 'unknown';
+  readonly sockets: readonly {
+    readonly socket: S;
+    readonly open: boolean;                 // readyState === WebSocket.OPEN
+    readonly uid: string;
+    readonly connectedAt: number;
+    readonly autoResponseAt: number | null;
+  }[];
+};
+```
+
+Pure functions, all exported for table tests:
+
+| function | role |
+|---|---|
+| `toRoomConfig(options: BroadcastMessageOptions): RoomConfig` | defaults: `clientMessages: 'relay'`, `autoClose: true`, `autoCloseStrategy: 'alarm'`, `interval: 30_000`, `timeout: 60_000` |
+| `rebuild<S>(snap: Snapshot<S>): Room<S>` | only `open` sockets become conns (phase `open`); no sockets → `idle` |
+| `isStale(conn, now, timeout): boolean` | `now - lastSeenAt >= timeout` (same boundary as today's `isAliveSocket`) |
+| `closeFrame(cause): { code; reason }` | `peer`: echo the code, but map 1005/1006/1015 and anything outside 1000–4999 to 1000; `fault` → 1011; `stale` → 1000 `"idle timeout"` |
+| `createRoomMachine(config) => { transition, fx }` | the automaton, closed over the configuration |
+
+### 2.2 `transition` (one row per pair; the full table is the test)
+
+| event | from `idle` | from `live` |
+|---|---|---|
+| `connected` | `live` with one `greeting` conn (`lastSeenAt = now`), after the lazy sweep | add or replace the conn as `greeting`, after the lazy sweep |
+| `greeted` / `greetFailed` | same | `greeting` → `open` / `closing(fault)`; any other phase: same |
+| `published` | same | lazy sweep, then enqueue one delivery per `open` conn matching `target` (`uid` filter if non-empty, `excludes` by identity) |
+| `clientMessage` | same | lazy sweep; `relay`: enqueue to every `open` conn (sender included, as today); `ignore`: no enqueue |
+| `sent` | same | remove the first delivery to that socket |
+| `sendFailed` | same | conn → `closing(fault)`; drop its deliveries; the other deliveries stay (#24) |
+| `peerClosed` | `live` with that socket `closing(peer code, reason)` (upsert: the rebuilt room may not contain it) | upsert `closing(peer …)`; drop its deliveries |
+| `errored` | upsert `closing(fault)` | upsert `closing(fault)`; drop its deliveries |
+| `closeDone` | same | remove the conn; if none are left → `idle` (keeping `alarm`) |
+| `alarmFired` | same | `autoClose.kind === 'alarm'`: stale `open` conns → `closing(stale)`; otherwise same |
+| `alarmSet` / `alarmDeleted` | `alarm` ← `armed(at)` / `none` | same, on `live` |
+
+The *lazy sweep* applies only when `autoClose.kind === 'lazy'`: stale `open` conns become
+`closing(stale)` before anything is enqueued.
+
+### 2.3 `fx` (a function of the state only, in this order)
+
+- `idle`: `[deleteAlarm]` if `autoClose.kind === 'alarm'` and `alarm.kind !== 'none'`
+  (`armed` or `unknown`); else `[]`.
+- `live`, in this order:
+  1. `close` for every `closing` conn (with `closeFrame(cause)`)
+  2. `greet` for every `greeting` conn
+  3. `send` for every outbox entry, in order
+  4. `setAlarm(now + interval)` if `autoClose.kind === 'alarm'`, `alarm.kind === 'none'`
+     and some conn is not `closing`
+
+Each effect has a completion event that removes it from the next `fx`:
+
+| effect | completion event |
+|---|---|
+| `close` | `closeDone` |
+| `greet` | `greeted` / `greetFailed` |
+| `send` | `sent` / `sendFailed` |
+| `setAlarm` | `alarmSet` |
+| `deleteAlarm` | `alarmDeleted` |
+
+Hence the room **settles**: every completion event strictly shrinks the pending work. A
+table test asserts it for every row: drive `fx`/`transition` with a fake runner until `fx`
+is `[]`, within N steps.
+
+With `autoClose: false` or `'lazy'`, the library never touches the alarm, so a subclass's
+own alarms keep working as they do today.
+
+### 2.4 Driver (`src/broadcast-message.do/index.ts`)
+
+```ts
+private room(): RoomMachine<WebSocket> { return createRoomMachine(toRoomConfig(this.options)); }
+private snapshot(): Snapshot<WebSocket>     // ctx.getWebSockets() + deserializeAttachment()
+                                            // + getWebSocketAutoResponseTimestamp + Date.now()
+                                            // + alarm: await storage.getAlarm() in async handlers,
+                                            //   'unknown' in sync handlers (see below)
+private dispatchSync(event): void           // broadcast, webSocketMessage, webSocketClose, webSocketError
+private async dispatch(event): Promise<void> // createRoom (greet may await onConnect), alarm
+// loop: room = transition(rebuild(snapshot), event);
+//       repeat { const [e] = fx(room); if (!e) return; room = transition(room, run(e)); }  (max 10_000 steps,
+//       then throw RoomDidNotSettleError, a named error class)
+```
+
+Mapping effects to `ctx`:
+
+| effect | driver | completion event |
+|---|---|---|
+| `send` | `try { ws.send(data) }` | `sent`, or `sendFailed` on throw |
+| `close` | `try { ws.close(code, reason) } catch {}` | always `closeDone` |
+| `greet` | `await this.onConnect(ws, attachment)` | `greeted`, or `greetFailed` on throw/reject; async driver only |
+| `setAlarm` | `ctx.storage.setAlarm(at)` | `alarmSet` |
+| `deleteAlarm` | `ctx.storage.deleteAlarm()` | `alarmDeleted` |
+
+**Sync handlers.** `broadcast`, `webSocketMessage` and `webSocketClose` must stay
+synchronous. Subclasses override them with `void` return types (see the README), and an
+`async` base would break those overrides at compile time.
+
+- Storage effects in the sync driver are issued without `await`. DO storage operations are
+  ordered and the output gate holds outgoing messages until they are durable, so the
+  completion event is dispatched immediately.
+- The rejection is caught and logged.
+- `getAlarm()` is async, so the sync snapshot cannot read the alarm. The sync driver
+  rebuilds with `alarm: { kind: 'unknown' }`, so `fx` never sets an alarm from a sync path
+  (`setAlarm` needs `none`). On `idle` it still issues `deleteAlarm`:
+  - deleting an absent alarm is harmless;
+  - this makes "no alarm while zero sockets" hold after the last socket closes in
+    `webSocketClose` / `webSocketError` / a failed send (#23, #25).
+- In the sync path `fx` never yields `greet`: `rebuild` produces no `greeting` conns.
+  `run(greet)` in the sync driver throws `RoomDidNotSettleError`.
+
+**Hibernation.** Constructor: `setWebSocketAutoResponse` only. The `sessions` loop and all
+in-memory mirrors are removed.
+
+**Public surface kept:**
+
+- `options`, `AUTO_CLOSE`, `INTERVAL`, `TIMEOUT`, `REQUEST_RESPONSE_PAIR`
+- `createRoom(roomId, uid?)`
+- `broadcast(message, { uid, excludes }): void`
+- `isAliveSocket(ws)`, implemented with `isStale`
+- `webSocketMessage`, `webSocketClose`, `fetch`, `alarm`
+
+New members:
+
+- `webSocketError`
+- `protected onConnect(ws, attachment): void | Promise<void>` (no-op)
+- `protected get sessions(): Set<WebSocket>` (`@deprecated`, `new Set(ctx.getWebSockets())`)
+
+### 2.5 Quint ↔ TypeScript
+
+| `specs/room.qnt` | TypeScript |
+|---|---|
+| `Room = Idle \| Live`, `ConnPhase`, `CloseReason`, `Alarm = NoAlarm \| Armed \| Unknown` | `Room<S>`, `ConnPhase`, `CloseCause`, `Alarm` |
+| `Event` constructors | `RoomEvent<S>` kinds (same names, camelCase) |
+| `Effect` constructors | `RoomEffect<S>` kinds |
+| `transition`, `fx`, `rebuild`, `sweep`, `isStale` | same names |
+| `settle` + `runEffect` | driver loop + `run(effect)` |
+| consts `CLIENT_MODE`, `STRATEGY`, `AUTO_CLOSE` | `RoomConfig.clientMessages`, `RoomConfig.autoClose.kind` |
+| `bugRelay` / `bugSend` / `bugAlarm` | current code for #22 / #24 / #23 and #25 |
+
+The spec abstracts away `uid` targeting (a nondeterministic target set), the payload and the
+greet payload. Close codes are reduced to the cause.
+
+## 3. Issue mapping and options
+
+| issue | change | option / default | compat note |
+|---|---|---|---|
+| #27 | vitest 5.0.x, `@cloudflare/vitest-plugin` (codemod), Node 24 for dev/CI, drop `zod` + `@hono/zod-validator` in favour of `hono/validator` | none | Removing the validator keeps the `hono >=4.3.0` peer. `@hono/zod-validator@0.9` needs `hono >=4.11.2`. Only `uid` is parsed. Zero runtime deps after. |
+| #25 | no `sessions` field; the state is rebuilt per event | none | `sessions` becomes a deprecated getter. A subclass that *redeclares* `protected sessions = new Set()` (the README example does) hits TS2610, so the README example is updated and this goes in the changeset. |
+| #24 | `webSocketError` → `closing(fault)` → `close(1011)`; guarded `send`; a failed send closes that socket (1011) and delivery to others continues; `webSocketClose` replies `close(code, reason)` with normalized code, guarded | none (always on) | `broadcast` keeps returning `void` (a `number` return breaks `void` overrides). The delivered count is left for a follow-up issue. README: note compat date `2026-04-07` / `web_socket_auto_reply_to_close`. |
+| #22 | `clientMessage` edge honours `clientMessages` | `clientMessages: 'relay' \| 'ignore'`, default `'relay'` | Relayed frames now go through the machine, not `this.broadcast()`. A subclass that overrides `broadcast` no longer sees relays; the changeset says so. README: RPC-only publish pattern. |
+| #26 | `uid` optional: the route generates `crypto.randomUUID()` when absent (an empty `uid=` stays 400); `connected` → `greeting` → `greet` effect → `onConnect(ws, attachment)` | `onConnect` overridable, default no-op | `WebSocketAttachment.uid` stays `string` (no `null`), so the type is unchanged. A failing `onConnect` closes that socket with 1011. |
+| #23 | `autoClose` gains a strategy: `'alarm'` (today) or `'lazy'` (no alarm, stale sockets closed on the next event). `idle` deletes the alarm. | `autoCloseStrategy: 'alarm' \| 'lazy'`, default `'alarm'` | README documents the trade-off. `'alarm'` wakes the DO every `interval` and bounds idle sockets by `timeout + interval`. `'lazy'` lets the DO hibernate and never delivers to a stale socket, but an idle room keeps stale sockets until the next event (spec witnesses `witnessAlarmSendsToStale`, `witnessLazyUnbounded`). |
+
+## 4. Ordered task list
+
+Each task:
+
+- follows TDD (failing test first);
+- ends with `pnpm lint && pnpm typecheck && pnpm test` green and `pnpm mutate` clean for
+  `room-machine.ts`;
+- runs `pnpm spec:check` if the machine's semantics changed;
+- adds its own changeset;
+- is one commit (or a small series).
+
+| id | issue | files | tests |
+|---|---|---|---|
+| T0 | — | `specs/room.qnt`, `specs/check.sh`, this plan, `mutator.config.json`, `vitest.unit.config.ts`, `package.json` scripts (`mutate`, `spec:*`), `.gitignore` | `pnpm spec:check` (done; see §5) |
+| T1 | #27 tooling | `.mise.toml` / new `.node-version` (Node 24); `.github/workflows/*.yml` (`node-version-file: .node-version`); `package.json` (`engines.node` relaxed to `>=18`, `vitest ~5.0.5`, `@cloudflare/vitest-plugin`, remove `@cloudflare/vitest-pool-workers`); `vitest.workspace.ts` → `vitest.config.ts` (projects: `vitest.unit.config.ts` + workers project) via `npx @cloudflare/codemods vitest:pool-workers-to-vitest-plugin`; `tsconfig.json` / `test/tsconfig.json` types | Existing unit + e2e suites green. Mutator smoke run: `npx mutator --include 'src/client/**'` completes. **Gate:** if e2e fails on vitest 5.0.x (workers-sdk#16850 affects 5.1), stop and report a blocker; do **not** fall back to vitest 4.1 silently (mutator-vitest peers `vitest ^5`). |
+| T2 | #27 deps | `src/broadcast-message.do/app/index.ts`, `src/index.ts` (`hono/validator`), `package.json` (remove `zod`, `@hono/zod-validator`), README "Basic Usage" snippet | `app/app.e2e.test.ts`: the 4 existing cases. New: an `expectTypeOf` check that `hc<BroadcastMessageAppType>` still accepts `{ query: { uid }, param: { roomId } }`. Changeset: patch, "drop zod runtime deps". |
+| T3 | core (#25 prep) | new `src/broadcast-message.do/room-machine.ts` (types, `toRoomConfig`, `rebuild`, `isStale`, `closeFrame`, `createRoomMachine`) with the core edges: `connected` (straight to `open` until T7), `published`, `clientMessage` (relay), `sent`, `peerClosed`, `closeDone`, `alarmFired` / `alarmSet` / `alarmDeleted`, plus explicit same-state rows | New `room-machine.unit.test.ts`: `transition` table (every `Room.kind` × `RoomEvent.kind`), `fx` table, `rebuild` table, `toRoomConfig` defaults, `isStale` boundary (`timeout - 1`, `timeout`), and a "settles" property over the table. Mutator: 100% on `room-machine.ts`. |
+| T4 | #25 | `src/broadcast-message.do/index.ts` (driver: `snapshot`, `dispatch`, `dispatchSync`, `run`, `RoomDidNotSettleError`; remove the `sessions` field, deprecated getter; `onStart` only sets auto-response), `internal.ts` (drop `sessions`), README "Protected Methods and Fields" + example | `broadcast-message.do.e2e.test.ts`: replace `instance.sessions` with `state.getWebSockets()`. New cases: (a) a fresh instance on the same id sees existing sockets, so state is rebuilt, not mirrored; (b) the last socket closing via `webSocketClose` deletes the alarm; (c) `alarm()` with all sockets stale closes them and does not re-arm. Driver order test: one case asserting close → send → setAlarm order. Changeset: minor (deprecated `sessions`). |
+| T5 | #24 | `room-machine.ts` (`sendFailed`, `errored` edges, `closeFrame` codes); `index.ts` (`webSocketError`, guarded `send` / `close`, close reply); README (compat date) | Table rows: `sendFailed` keeps the other deliveries; `errored` upsert on `idle`/`live`; `peerClosed` with 1005/1006/1015/999/5000 → 1000. e2e: a socket whose `send` throws (spy) does not stop delivery to a second socket, and is closed with 1011; `webSocketError` closes with 1011; `webSocketClose` calls `ws.close(code, reason)`, and a throwing `close` is swallowed. Verify in workerd which codes `ws.close` accepts (1011, 1000), and keep the result as a regression test. Changeset: patch. |
+| T6 | #22 | `types.ts` (`clientMessages`), `room-machine.ts` (`toRoomConfig`, `clientMessage` ignore row), `index.ts` (`webSocketMessage` → `dispatchSync`), README (option + RPC-only publish pattern) | Table: `clientMessage` × {relay, ignore} × {idle, live}. e2e: in ignore mode a client frame reaches no socket. Update the existing "handles WebSocket messages" case to assert delivery (send spy), not the `broadcast` spy. Changeset: minor. |
+| T7 | #26 | `app/index.ts` (optional `uid`, generate `crypto.randomUUID()`; empty → 400), `src/index.ts`, `room-machine.ts` (`greeting` phase, `greeted` / `greetFailed`, `greet` effect), `index.ts` (`createRoom(roomId, uid?)`, `onConnect`), README | Table: `connected` → `greeting`; `fx(greeting)` = `[greet]`; `greeted` / `greetFailed` rows. `app.e2e.test.ts`: the missing-uid case changes from 400 to 101 with a generated uid; empty uid stays 400. e2e: an `onConnect` that sends `{"v":1}` is received by the client; a throwing `onConnect` closes with 1011. Changeset: minor. |
+| T8 | #23 | `types.ts` (`autoCloseStrategy`), `room-machine.ts` (`autoClose.kind === 'lazy'` sweep in `connected` / `published` / `clientMessage`; `idle` → `deleteAlarm` only for `'alarm'`), README (trade-off section on `autoClose` / `interval`) | Table: the sweep rows for lazy; `alarmFired` is the same state under lazy/off; `fx(idle, armed)` × strategy. e2e: lazy mode sets no alarm on `createRoom`; a stale socket is closed on the next `broadcast` and receives nothing. `pnpm spec:check`. Changeset: minor. |
+| T9 | all | README pass, `CHANGELOG` via changesets, final `pnpm spec:check`, `pnpm mutate`, `pnpm build` (check `dist/*.d.ts` keeps the public types) | Full suite. Close #22–#27 from the PR body. |
+
+## 5. Spec status (T0)
+
+Run on 2026-12-18 with quint 0.35.0, `--max-steps=30 --max-samples=10000 --seed=1`
+(`bash specs/check.sh`, about 40 s):
+
+```
+expected   main               invariant                  got
+ok         correctRelayAlarm  safety                     ok
+ok         correctIgnoreLazy  safety                     ok
+ok         correctIgnoreOff   safety                     ok
+violation  bugRelay           ignoreNoClientFrames       violation
+violation  bugSend            failedSendNoStarve         violation
+violation  bugAlarm           noAlarmWhenEmpty           violation
+violation  correctRelayAlarm  witnessFailWithDelivery    violation
+violation  correctRelayAlarm  witnessStaleClosed         violation
+violation  correctRelayAlarm  witnessWakeWithSockets     violation
+violation  correctRelayAlarm  witnessClientRelayed       violation
+violation  correctRelayAlarm  witnessAlarmSendsToStale   violation
+violation  correctIgnoreLazy  witnessStaleClosed         violation
+violation  correctIgnoreLazy  witnessLazyUnbounded       violation
+```
+
+Every `safety` trace reaches the full 31 states, so there is no deadlock. `quint run`
+samples traces and does not enumerate them: "no violation" is evidence, not proof.
+
+The spec models the sync-handler limitation: `publish`, `clientFrame` and `deliver`
+rebuild with `Unknown` (§2.4), `fireAlarm` with `NoAlarm` (the alarm is consumed before
+`alarm()` runs), and `connect` with the stored value. If T4 changes this, update `handle`
+in the spec to match.
+
+## 6. Open decisions for the user
+
+1. **`sessions`.** A deprecated getter (TS2610 for subclasses that redeclare it) or plain
+   removal. The plan picks the getter.
+2. **`autoCloseStrategy` default.** The plan keeps `'alarm'` for compat. `'lazy'` is the
+   better default for cost (#23); flipping it is a candidate for the next major.
+3. **Stale close code.** Today `ws.close()` sends no code. The plan sends 1000
+   `"idle timeout"`.

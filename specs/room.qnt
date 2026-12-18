@@ -1,0 +1,558 @@
+// -*- mode: Bluespec; -*-
+//
+// room.qnt — the BroadcastMessage room as a finite automaton (design for #22-#26).
+//
+// What is modelled
+// ----------------
+// * The ROOM (pure core, mirrors src/broadcast-message.do/room-machine.ts):
+//     Room = Idle | Live, per-connection phase Greeting | Open | Closing(reason),
+//     an outbox of pending deliveries, the stored alarm and the clock.
+//     `transition(room, event) -> room` and `fx(room) -> List[Effect]` are pure.
+// * The DRIVER (the only impure part): every handler rebuilds the room from what
+//   survives hibernation (`rebuild`: ctx.getWebSockets() + attachments +
+//   auto-response timestamps + storage alarm + now), applies one event, then runs
+//   fx(room)[0] against the runtime, feeds its completion event back through
+//   `transition`, and repeats until fx(room) is empty ("settles").
+//   Each handler is ONE atomic action: a Durable Object processes one event at a
+//   time (input gates), and broadcast()/webSocket* never await between effects
+//   (storage effects are issued without awaiting; DO output gates order them).
+// * The ENVIRONMENT: clients connect, ping (auto-response, no wake), send frames,
+//   close, error; the runtime delivers webSocketClose / webSocketError later
+//   (`pending`); any send may throw (nondeterministic `failing` set); the alarm
+//   fires at its deadline; the clock ticks; the instance may hibernate.
+// * Hibernation: `hibernate` wipes `mem`, the only in-memory var. No ROOM action
+//   reads `mem` (it exists to show that nothing depends on in-memory state, #25).
+//
+// Constants (instances at the bottom)
+//   CLIENT_MODE    "relay" | "ignore"          option clientMessages (#22)
+//   STRATEGY       "alarm" | "lazy"            option autoCloseStrategy (#23)
+//   AUTO_CLOSE     bool                        option autoClose
+//   LEGACY_RELAY   bug: relay even in ignore mode               (pre-#22 code)
+//   ABORT_ON_THROW bug: a throwing send aborts the broadcast    (pre-#24 code)
+//   KEEP_ALARM     bug: alarm not cleared when the room empties (pre-#23/#25 code)
+//
+// Invariants (must hold on every correct* instance)
+//   ignoreNoClientFrames  in ignore mode no client frame is ever sent to anyone
+//   failedSendNoStarve    a failed send never prevents delivery to the other
+//                         targeted open sockets of the same handler step
+//   noSendToClosed        every send attempt targets a socket the runtime has open
+//                         and whose close/error the room has not already handled
+//   noAlarmWhenEmpty      quiescent (no runtime event pending) and no open socket
+//                         => no alarm stored
+//   staleBound            alarm strategy + autoClose: an open socket is never idle
+//                         longer than TIMEOUT + INTERVAL (alarm fires on time)
+//   staleNeverReceives    lazy strategy + autoClose: no send to a stale socket
+//   lazyNeverWakes        lazy strategy: the alarm never wakes the object
+//   settles               after every handler fx(room) is empty
+//   safety                conjunction of the above
+//
+// Reachability witnesses (VIOLATED BY DESIGN; a violation proves the guarded
+// path is reached, it is not a bug)
+//   witnessFailWithDelivery   a step where one send failed and another delivered
+//   witnessStaleClosed        a stale socket closed by the room
+//   witnessWakeWithSockets    a hibernated object woken while sockets are open
+//   witnessClientRelayed      a client frame relayed (relay mode only)
+//   witnessAlarmSendsToStale  alarm strategy: a stale socket can still receive until
+//                             the next alarm (why staleNeverReceives is lazy-only)
+//   witnessLazyUnbounded      lazy strategy: an idle room keeps a stale socket open
+//                             past TIMEOUT + INTERVAL (why staleBound is alarm-only)
+//
+// Commands: specs/check.sh runs all of the below and fails on an unexpected verdict.
+//   npx -y @informalsystems/quint@0.35.0 typecheck specs/room.qnt
+//   # must hold (safety):
+//   npx -y @informalsystems/quint@0.35.0 run specs/room.qnt --main=<correctRelayAlarm|correctIgnoreLazy|correctIgnoreOff> \
+//     --invariant=safety --max-steps=30 --max-samples=10000 --seed=1
+//   # must be violated (bug instances reproduce the legacy code):
+//   ... --main=bugRelay --invariant=ignoreNoClientFrames
+//   ... --main=bugSend  --invariant=failedSendNoStarve
+//   ... --main=bugAlarm --invariant=noAlarmWhenEmpty
+//   # witnesses (must be violated):
+//   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale>
+//   ... --main=correctIgnoreLazy --invariant=<witnessStaleClosed|witnessLazyUnbounded>
+//
+// Results (2026-12-18, quint 0.35.0, --max-steps=30 --max-samples=10000 --seed=1):
+//   safety: [ok] on correctRelayAlarm, correctIgnoreLazy, correctIgnoreOff
+//           (every trace reaches 31 states: no deadlock)
+//   bug instances and all witnesses: [violation] as expected
+
+module room {
+  const CLIENT_MODE: str
+  const STRATEGY: str
+  const AUTO_CLOSE: bool
+  const LEGACY_RELAY: bool
+  const ABORT_ON_THROW: bool
+  const KEEP_ALARM: bool
+
+  pure val SOCKETS = Set(1, 2, 3)
+  pure val TIMEOUT = 3
+  pure val INTERVAL = 2
+  pure val MAX_TIME = 14
+  pure val MAX_EFFECTS = 24
+
+  pure val MANAGE_ALARM = AUTO_CLOSE and STRATEGY == "alarm"
+  pure val LAZY_SWEEP = AUTO_CLOSE and STRATEGY == "lazy"
+  pure val RELAYS = CLIENT_MODE == "relay" or LEGACY_RELAY
+
+  pure def max(a: int, b: int): int = if (a > b) a else b
+
+  // ---------------------------------------------------------------- room (pure)
+
+  // Unknown: a synchronous handler (broadcast / webSocketMessage / webSocketClose /
+  // webSocketError) cannot await storage.getAlarm(); it never sets an alarm and
+  // deletes on Idle (deleting an absent alarm is harmless).
+  type Alarm = NoAlarm | Armed(int) | Unknown
+  type CloseReason = PeerClose | Fault | Stale
+  type ConnPhase = Greeting | Open | Closing(CloseReason)
+  type Conn = { phase: ConnPhase, lastSeen: int }
+  type Origin = Server | Client(int)
+  type Delivery = { to: int, origin: Origin }
+  type View = { conns: int -> Conn, outbox: List[Delivery], alarm: Alarm, now: int }
+  type Room = Idle({ alarm: Alarm, now: int }) | Live(View)
+
+  type Event =
+    | Connected(int)
+    | Greeted(int)
+    | GreetFailed(int)
+    | Published(Set[int])
+    | ClientMsg(int)
+    | Sent(int)
+    | SendFailed(int)
+    | PeerClosed(int)
+    | Errored(int)
+    | CloseDone(int)
+    | AlarmFired
+    | AlarmSet(int)
+    | AlarmDeleted
+
+  type Effect = Close(int) | Greet(int) | Send(Delivery) | SetAlarm(int) | DeleteAlarm
+
+  pure def emptyOutbox: List[Delivery] = List()
+
+  pure def view(r: Room): View = match r {
+    | Idle(x) => { conns: Map(), outbox: emptyOutbox, alarm: x.alarm, now: x.now }
+    | Live(v) => v
+  }
+
+  pure def toRoom(v: View): Room =
+    if (v.conns.keys().size() == 0) Idle({ alarm: v.alarm, now: v.now }) else Live(v)
+
+  pure def isStale(c: Conn, now: int): bool = now - c.lastSeen >= TIMEOUT
+  pure def isOpen(c: Conn): bool = c.phase == Open
+  pure def isClosing(c: Conn): bool = match c.phase {
+    | Closing(_) => true
+    | _ => false
+  }
+
+  pure def ids(v: View, p: Conn => bool): Set[int] = v.conns.keys().filter(s => p(v.conns.get(s)))
+  pure def openIds(v: View): Set[int] = ids(v, isOpen)
+
+  // conns in `ss` -> Closing(reason); their pending deliveries are dropped
+  pure def markClosing(v: View, ss: Set[int], reason: CloseReason): View = {
+    ...v,
+    conns: v.conns.keys().mapBy(s =>
+      if (ss.contains(s)) { ...v.conns.get(s), phase: Closing(reason) } else v.conns.get(s)),
+    outbox: v.outbox.select(d => not(ss.contains(d.to))),
+  }
+
+  // lazy strategy (#23): stale open conns are closed before anything is delivered
+  pure def sweep(v: View): View =
+    if (LAZY_SWEEP) markClosing(v, ids(v, c => isOpen(c) and isStale(c, v.now)), Stale) else v
+
+  pure def enqueue(v: View, targets: Set[int], o: Origin): View =
+    { ...v, outbox: targets.fold(v.outbox, (l, s) => l.append({ to: s, origin: o })) }
+
+  pure def removeFirst(l: List[Delivery], s: int): List[Delivery] =
+    l.foldl({ out: emptyOutbox, done: false }, (acc, d) =>
+      if (not(acc.done) and d.to == s) { ...acc, done: true } else { ...acc, out: acc.out.append(d) }).out
+
+  // the event's subject may be unknown to the rebuilt room (readyState no longer OPEN)
+  pure def upsertClosing(v: View, s: int, reason: CloseReason): View = {
+    ...v,
+    conns: v.conns.put(s, { phase: Closing(reason), lastSeen: v.now }),
+    outbox: v.outbox.select(d => d.to != s),
+  }
+
+  pure def drop(v: View, s: int): View = {
+    ...v,
+    conns: v.conns.keys().exclude(Set(s)).mapBy(k => v.conns.get(k)),
+    outbox: v.outbox.select(d => d.to != s),
+  }
+
+  pure def setPhaseIf(v: View, s: int, src: ConnPhase, dst: ConnPhase): View =
+    if (v.conns.keys().contains(s) and v.conns.get(s).phase == src)
+      { ...v, conns: v.conns.set(s, { ...v.conns.get(s), phase: dst }) }
+    else v
+
+  pure def transition(r: Room, e: Event): Room = {
+    val v = view(r)
+    toRoom(match e {
+      | Connected(s) => sweep({ ...v, conns: v.conns.put(s, { phase: Greeting, lastSeen: v.now }) })
+      | Greeted(s) => setPhaseIf(v, s, Greeting, Open)
+      | GreetFailed(s) => setPhaseIf(v, s, Greeting, Closing(Fault))
+      | Published(target) => {
+          val sv = sweep(v)
+          enqueue(sv, openIds(sv).intersect(target), Server)
+        }
+      | ClientMsg(s) => {
+          val sv = sweep(v)
+          if (RELAYS) enqueue(sv, openIds(sv), Client(s)) else sv
+        }
+      | Sent(s) => { ...v, outbox: removeFirst(v.outbox, s) }
+      | SendFailed(s) =>
+          if (v.conns.keys().contains(s)) markClosing(v, Set(s), Fault) else v
+      | PeerClosed(s) => upsertClosing(v, s, PeerClose)
+      | Errored(s) => upsertClosing(v, s, Fault)
+      | CloseDone(s) => drop(v, s)
+      | AlarmFired =>
+          if (MANAGE_ALARM) markClosing(v, ids(v, c => isOpen(c) and isStale(c, v.now)), Stale) else v
+      | AlarmSet(at) => { ...v, alarm: Armed(at) }
+      | AlarmDeleted => { ...v, alarm: NoAlarm }
+    })
+  }
+
+  pure def fx(r: Room): List[Effect] = match r {
+    | Idle(x) =>
+        if (MANAGE_ALARM and not(KEEP_ALARM) and x.alarm != NoAlarm) [DeleteAlarm] else List()
+    | Live(v) => {
+        val closes = ids(v, isClosing).fold(List(), (l, s) => l.append(Close(s)))
+        val greets = ids(v, c => c.phase == Greeting).fold(List(), (l, s) => l.append(Greet(s)))
+        val sends = v.outbox.foldl(List(), (l, d) => l.append(Send(d)))
+        val wantsAlarm = MANAGE_ALARM and v.alarm == NoAlarm and ids(v, c => not(isClosing(c))).size() > 0
+        val alarms = if (wantsAlarm) [SetAlarm(v.now + INTERVAL)] else List()
+        closes.concat(greets).concat(sends).concat(alarms)
+      }
+  }
+
+  // ---------------------------------------------------------------- runtime
+
+  type RtPhase = RtUnused | RtOpen | RtPeerClosing | RtServerClosing | RtErrored | RtDone
+  type RtSock = { phase: RtPhase, connectedAt: int, lastPong: int }
+  type RtEvent = EvClose(int) | EvError(int)
+  type Attempt = { to: int, origin: Origin, rtOpen: bool, handled: bool, stale: bool }
+
+  var sockets: int -> RtSock        // ctx.getWebSockets() + attachments + auto-response ts
+  var storedAlarm: Alarm            // ctx.storage alarm
+  var now: int
+  var pending: Set[RtEvent]         // webSocketClose / webSocketError not yet delivered
+  var awake: bool
+  var mem: Set[int]                 // in-memory cache; wiped by hibernate; never read by the room
+  // ghosts
+  var attempts: List[Attempt]
+  var handled: Set[int]             // sockets whose close/error event the room processed
+  var stepTargets: Set[int]
+  var stepFailed: Set[int]
+  var stepGot: Set[int]
+  var closedStale: Set[int]
+  var alarmWakes: int
+  var wokeWithSockets: bool
+  var unsettled: bool
+
+  pure def lastSeenOf(k: RtSock): int = max(k.connectedAt, k.lastPong)
+
+  pure def rebuild(sk: int -> RtSock, a: Alarm, t: int): Room =
+    toRoom({
+      conns: sk.keys().filter(s => sk.get(s).phase == RtOpen)
+        .mapBy(s => { phase: Open, lastSeen: lastSeenOf(sk.get(s)) }),
+      outbox: emptyOutbox,
+      alarm: a,
+      now: t,
+    })
+
+  type World = {
+    room: Room, sk: int -> RtSock, alarm: Alarm,
+    attempts: List[Attempt], handled: Set[int],
+    targets: Set[int], failed: Set[int], got: Set[int], closedStale: Set[int],
+  }
+
+  pure def setRt(sk: int -> RtSock, s: int, p: RtPhase): int -> RtSock =
+    sk.set(s, { ...sk.get(s), phase: p })
+
+  pure def closeRt(p: RtPhase): RtPhase = match p {
+    | RtOpen => RtServerClosing
+    | RtPeerClosing => RtDone          // reply completes the handshake (#24)
+    | RtErrored => RtDone
+    | _ => p                           // close on a closing/done socket: caught, no-op
+  }
+
+  pure def reasonOf(r: Room, s: int): CloseReason = match r {
+    | Idle(_) => Fault
+    | Live(v) => match v.conns.get(s).phase {
+        | Closing(reason) => reason
+        | _ => Fault
+      }
+  }
+
+  // run one effect against the runtime and feed its completion event back
+  pure def runEffect(w: World, ef: Effect, failing: Set[int], t: int): World = match ef {
+    | Close(s) => {
+        val stale = reasonOf(w.room, s) == Stale
+        { ...w,
+          sk: setRt(w.sk, s, closeRt(w.sk.get(s).phase)),
+          closedStale: if (stale) w.closedStale.union(Set(s)) else w.closedStale,
+          room: transition(w.room, CloseDone(s)) }
+      }
+    | Greet(s) =>
+        { ...w, room: transition(w.room, if (failing.contains(s)) GreetFailed(s) else Greeted(s)) }
+    | Send(d) => {
+        val k = w.sk.get(d.to)
+        val a = { to: d.to, origin: d.origin, rtOpen: k.phase == RtOpen,
+                  handled: w.handled.contains(d.to), stale: t - lastSeenOf(k) >= TIMEOUT }
+        val ok = k.phase == RtOpen and not(failing.contains(d.to))
+        val w1 = { ...w, attempts: w.attempts.append(a) }
+        if (ok) { ...w1, got: w1.got.union(Set(d.to)), room: transition(w1.room, Sent(d.to)) }
+        else {
+          val r1 = transition(w1.room, SendFailed(d.to))
+          val r2 = if (ABORT_ON_THROW) toRoom({ ...view(r1), outbox: emptyOutbox }) else r1
+          { ...w1, failed: w1.failed.union(Set(d.to)), room: r2 }
+        }
+      }
+    | SetAlarm(at) => { ...w, alarm: Armed(at), room: transition(w.room, AlarmSet(at)) }
+    | DeleteAlarm => { ...w, alarm: NoAlarm, room: transition(w.room, AlarmDeleted) }
+  }
+
+  pure def settle(w: World, failing: Set[int], t: int): World =
+    range(0, MAX_EFFECTS).foldl(w, (acc, _) => {
+      val effs = fx(acc.room)
+      if (effs.length() == 0) acc else runEffect(acc, effs.head(), failing, t)
+    })
+
+  pure def targetsOf(r: Room): Set[int] = view(r).outbox.foldl(Set(), (acc, d) => acc.union(Set(d.to)))
+
+  // one handler invocation: rebuild -> transition(event) -> settle.
+  // `alarmBefore` is what the handler can know about the stored alarm (Unknown in
+  // sync handlers, NoAlarm inside alarm(), the stored value in async createRoom).
+  action handle(ev: Event, alarmBefore: Alarm, isAlarm: bool): bool = {
+    nondet failing = SOCKETS.powerset().oneOf()
+    val r1 = transition(rebuild(sockets, alarmBefore, now), ev)
+    val w0: World = {
+      room: r1, sk: sockets, alarm: if (isAlarm) NoAlarm else storedAlarm, attempts: attempts,
+      handled: match ev {
+        | PeerClosed(s) => handled.union(Set(s))
+        | Errored(s) => handled.union(Set(s))
+        | _ => handled
+      },
+      targets: targetsOf(r1), failed: Set(), got: Set(), closedStale: closedStale,
+    }
+    val w = settle(w0, failing, now)
+    val openNow = sockets.keys().filter(s => sockets.get(s).phase == RtOpen)
+    all {
+      sockets' = w.sk,
+      storedAlarm' = w.alarm,
+      attempts' = w.attempts,
+      handled' = w.handled,
+      stepTargets' = w.targets,
+      stepFailed' = w.failed,
+      stepGot' = w.got,
+      closedStale' = w.closedStale,
+      unsettled' = (unsettled or fx(w.room).length() > 0),
+      alarmWakes' = if (isAlarm) alarmWakes + 1 else alarmWakes,
+      wokeWithSockets' = (wokeWithSockets or (not(awake) and openNow.size() > 0)),
+      awake' = true,
+      mem' = w.sk.keys().filter(s => w.sk.get(s).phase == RtOpen),
+    }
+  }
+
+  action keepGhosts: bool = all {
+    attempts' = attempts, handled' = handled, stepTargets' = Set(), stepFailed' = Set(),
+    stepGot' = Set(), closedStale' = closedStale, alarmWakes' = alarmWakes,
+    wokeWithSockets' = wokeWithSockets, unsettled' = unsettled,
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  // fetch /rooms/:id -> acceptWebSocket + serializeAttachment, then the Connected handler
+  action connect: bool = {
+    nondet s = SOCKETS.oneOf()
+    nondet failing = SOCKETS.powerset().oneOf()
+    val sk1 = sockets.set(s, { phase: RtOpen, connectedAt: now, lastPong: now })
+    // the handler sees the freshly accepted socket
+    val r1 = transition(rebuild(sk1, storedAlarm, now), Connected(s))
+    val w = settle({ room: r1, sk: sk1, alarm: storedAlarm, attempts: attempts, handled: handled,
+                     targets: Set(), failed: Set(), got: Set(), closedStale: closedStale }, failing, now)
+    all {
+      sockets.get(s).phase == RtUnused,
+      sockets' = w.sk, storedAlarm' = w.alarm, attempts' = w.attempts, handled' = w.handled,
+      stepTargets' = Set(), stepFailed' = w.failed, stepGot' = Set(), closedStale' = w.closedStale,
+      unsettled' = (unsettled or fx(w.room).length() > 0),
+      alarmWakes' = alarmWakes,
+      wokeWithSockets' = (wokeWithSockets or (not(awake) and openSockets.size() > 0)),
+      awake' = true,
+      mem' = w.sk.keys().filter(x => w.sk.get(x).phase == RtOpen),
+      now' = now,
+      pending' = pending,
+    }
+  }
+
+  // RPC stub.broadcast(message, { uid / excludes }) -> the subset it targets
+  action publish: bool = {
+    nondet target = SOCKETS.powerset().oneOf()
+    all { handle(Published(target), Unknown, false), now' = now, pending' = pending }
+  }
+
+  // webSocketMessage (the auto-response ping never reaches it)
+  action clientFrame: bool = {
+    nondet s = SOCKETS.oneOf()
+    all { sockets.get(s).phase == RtOpen, handle(ClientMsg(s), Unknown, false), now' = now, pending' = pending }
+  }
+
+  // runtime delivers webSocketClose / webSocketError
+  action deliver: bool = {
+    nondet ev = pending.oneOf()
+    all {
+      pending.size() > 0,
+      handle(match ev { | EvClose(s) => PeerClosed(s) | EvError(s) => Errored(s) }, Unknown, false),
+      now' = now,
+      pending' = pending.exclude(Set(ev)),
+    }
+  }
+
+  // alarm(): the stored alarm is consumed before the handler runs
+  action fireAlarm: bool = all {
+    match storedAlarm { | Armed(at) => now >= at | _ => false },
+    handle(AlarmFired, NoAlarm, true),
+    now' = now,
+    pending' = pending,
+  }
+
+  // ---- environment-only actions (no handler runs)
+
+  action envOnly(sk: int -> RtSock, p: Set[RtEvent]): bool = all {
+    sockets' = sk, pending' = p, storedAlarm' = storedAlarm, now' = now, awake' = awake, mem' = mem,
+    keepGhosts,
+  }
+
+  action ping: bool = {
+    nondet s = SOCKETS.oneOf()
+    all { sockets.get(s).phase == RtOpen, envOnly(sockets.set(s, { ...sockets.get(s), lastPong: now }), pending) }
+  }
+
+  action peerClose: bool = {
+    nondet s = SOCKETS.oneOf()
+    all { sockets.get(s).phase == RtOpen, envOnly(setRt(sockets, s, RtPeerClosing), pending.union(Set(EvClose(s)))) }
+  }
+
+  action socketError: bool = {
+    nondet s = SOCKETS.oneOf()
+    all { sockets.get(s).phase == RtOpen, envOnly(setRt(sockets, s, RtErrored), pending.union(Set(EvError(s)))) }
+  }
+
+  // the peer acknowledges a server-initiated close; the runtime then calls webSocketClose
+  action peerAck: bool = {
+    nondet s = SOCKETS.oneOf()
+    all { sockets.get(s).phase == RtServerClosing, envOnly(setRt(sockets, s, RtDone), pending.union(Set(EvClose(s)))) }
+  }
+
+  // time cannot pass an armed alarm's deadline: the alarm fires on time
+  action tick: bool = all {
+    now < MAX_TIME,
+    match storedAlarm { | Armed(at) => now < at | _ => true },
+    sockets' = sockets, pending' = pending, storedAlarm' = storedAlarm, awake' = awake, mem' = mem,
+    now' = now + 1,
+    keepGhosts,
+  }
+
+  action hibernate: bool = all {
+    awake,
+    pending.size() == 0,
+    sockets' = sockets, pending' = pending, storedAlarm' = storedAlarm, now' = now,
+    awake' = false,
+    mem' = Set(),
+    keepGhosts,
+  }
+
+  action init = all {
+    sockets' = SOCKETS.mapBy(_ => { phase: RtUnused, connectedAt: 0, lastPong: 0 }),
+    storedAlarm' = NoAlarm,
+    now' = 0,
+    pending' = Set(),
+    awake' = true,
+    mem' = Set(),
+    attempts' = List(),
+    handled' = Set(),
+    stepTargets' = Set(),
+    stepFailed' = Set(),
+    stepGot' = Set(),
+    closedStale' = Set(),
+    alarmWakes' = 0,
+    wokeWithSockets' = false,
+    unsettled' = false,
+  }
+
+  action step = any {
+    connect, publish, clientFrame, deliver, fireAlarm,
+    ping, peerClose, socketError, peerAck, tick, hibernate,
+  }
+
+  // ---------------------------------------------------------------- properties
+
+  val openSockets: Set[int] = SOCKETS.filter(s => sockets.get(s).phase == RtOpen)
+
+  val ignoreNoClientFrames: bool =
+    CLIENT_MODE == "ignore" implies attempts.foldl(true, (ok, a) => ok and a.origin == Server)
+
+  val failedSendNoStarve: bool = stepTargets.exclude(stepFailed).subseteq(stepGot)
+
+  val noSendToClosed: bool = attempts.foldl(true, (ok, a) => ok and a.rtOpen and not(a.handled))
+
+  val noAlarmWhenEmpty: bool =
+    (pending.size() == 0 and openSockets.size() == 0) implies storedAlarm == NoAlarm
+
+  val staleBound: bool =
+    MANAGE_ALARM implies openSockets.forall(s => now - lastSeenOf(sockets.get(s)) <= TIMEOUT + INTERVAL)
+
+  val staleNeverReceives: bool = LAZY_SWEEP implies attempts.foldl(true, (ok, a) => ok and not(a.stale))
+
+  val lazyNeverWakes: bool = STRATEGY == "lazy" implies alarmWakes == 0
+
+  val settles: bool = not(unsettled)
+
+  val safety: bool = and {
+    ignoreNoClientFrames,
+    failedSendNoStarve,
+    noSendToClosed,
+    noAlarmWhenEmpty,
+    staleBound,
+    staleNeverReceives,
+    lazyNeverWakes,
+    settles,
+  }
+
+  // witnesses: violated by design
+  val witnessFailWithDelivery: bool = not(stepFailed.size() > 0 and stepGot.size() > 0)
+  val witnessStaleClosed: bool = closedStale.size() == 0
+  val witnessWakeWithSockets: bool = not(wokeWithSockets)
+  val witnessClientRelayed: bool = attempts.foldl(true, (ok, a) => ok and a.origin == Server)
+  val witnessAlarmSendsToStale: bool = attempts.foldl(true, (ok, a) => ok and not(a.stale))
+  val witnessLazyUnbounded: bool =
+    openSockets.forall(s => now - lastSeenOf(sockets.get(s)) <= TIMEOUT + INTERVAL)
+}
+
+module correctRelayAlarm {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true,
+              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+}
+
+module correctIgnoreLazy {
+  import room(CLIENT_MODE = "ignore", STRATEGY = "lazy", AUTO_CLOSE = true,
+              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+}
+
+module correctIgnoreOff {
+  import room(CLIENT_MODE = "ignore", STRATEGY = "alarm", AUTO_CLOSE = false,
+              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+}
+
+module bugRelay {
+  import room(CLIENT_MODE = "ignore", STRATEGY = "alarm", AUTO_CLOSE = true,
+              LEGACY_RELAY = true, ABORT_ON_THROW = false, KEEP_ALARM = false).*
+}
+
+module bugSend {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true,
+              LEGACY_RELAY = false, ABORT_ON_THROW = true, KEEP_ALARM = false).*
+}
+
+module bugAlarm {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true,
+              LEGACY_RELAY = false, ABORT_ON_THROW = false, KEEP_ALARM = true).*
+}

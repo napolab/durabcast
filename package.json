@@ -38,11 +38,7 @@
       }
     }
   },
-  "files": [
-    "dist",
-    "README.md",
-    "package.json"
-  ],
+  "files": ["dist", "README.md", "package.json"],
   "private": false,
   "license": "MIT",
   "publishConfig": {
@@ -59,6 +55,7 @@
     "@biomejs/biome": "^1.8.3",
     "@changesets/cli": "^2.27.7",
     "@cloudflare/vitest-pool-workers": "^0.5.18",
+    "@mizchi/mutator": "0.5.9",
     "hono": "^4.6.8",
     "tsup": "^8.2.3",
     "typescript": "^5.5.4",
@@ -74,7 +71,10 @@
     "build": "tsup",
     "test": "vitest --passWithNoTests",
     "release": "changeset publish",
-    "cf-typegen": "wrangler types --env test"
+    "cf-typegen": "wrangler types --env test",
+    "mutate": "mutator --since origin/main",
+    "spec:typecheck": "npx -y @informalsystems/quint@0.35.0 typecheck specs/room.qnt",
+    "spec:check": "bash specs/check.sh"
   },
   "engines": {
     "node": "22.18.0"
