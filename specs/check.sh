@@ -32,7 +32,12 @@ check violation bugNoDedup onceDelivered
 check violation bugNoRemember onceDelivered
 check violation bugWipeKeys syncLeavesKeys
 check violation bugWholeRound roundsMatchSteps
-for w in witnessFailWithDelivery witnessStaleClosed witnessWakeWithSockets witnessClientRelayed witnessAlarmSendsToStale witnessLateGreetFailure witnessDuplicateSuppressed witnessKeyEvicted; do
+check violation bugKeyOnly suppressOnlyDuplicates
+check violation bugLegacyDuplicate suppressOnlyDuplicates
+check violation bugSwallowRefusal conflictNeverSilent
+# the two key invariants are distinct: a refusal the driver swallows is not a wrong suppression
+check ok bugSwallowRefusal suppressOnlyDuplicates
+for w in witnessFailWithDelivery witnessStaleClosed witnessWakeWithSockets witnessClientRelayed witnessAlarmSendsToStale witnessLateGreetFailure witnessDuplicateSuppressed witnessKeyEvicted witnessConflictRefused witnessLegacyRefused; do
   check violation correctRelayAlarm "$w"
 done
 check violation correctIgnoreLazy witnessStaleClosed
