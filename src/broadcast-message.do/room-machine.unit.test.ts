@@ -869,22 +869,73 @@ describe('settle (driver loop)', () => {
 
 describe('settle scales with the room', () => {
   const many = (n: number) => Array.from({ length: n }, (_, i) => open(`s${i}`)) as unknown as [Conn<S>, ...Conn<S>[]];
+  const manyStale = (n: number) =>
+    Array.from({ length: n }, (_, i) => stale(`s${i}`)) as unknown as [Conn<S>, ...Conn<S>[]];
 
-  it('delivers to more than 10 000 sockets without a step bound error', () => {
+  // A fixed cap (a review flagged 10 000) would abort a broadcast mid-delivery in a larger room.
+  it('delivers one broadcast to 12 000 sockets without RoomDidNotSettleError', () => {
     const machine = createRoomMachine<S>(alarmConfig);
-    const room = machine.transition(live(many(10_001), [], armed(1)), {
-      kind: 'published',
-      data: 'x',
-      target: everyone,
-    });
-    let sends = 0;
-    settle(room, machine, (effect) => {
-      if (effect.kind === 'send') sends++;
+    const conns = many(12_000);
+    const room = machine.transition(live(conns, [], armed(1)), { kind: 'published', data: 'x', target: everyone });
+    const delivered = new Set<S>();
+    const settled = settle(room, machine, (effect) => {
+      if (effect.kind === 'send') delivered.add(effect.socket);
       return complete(effect);
     });
-    expect(sends).toBe(10_001);
-    // settle is O(n²) (plan §5.1): about 1.6 s here, more under mutator's instrumentation
+    expect(delivered.size).toBe(12_000);
+    expect(settled).toEqual(live(conns, [], armed(1)));
+    // settle is O(n²) (plan §5.1): about 2.5 s here, more under mutator's instrumentation
   }, 60_000);
+
+  // The bound is 2 * fx(room).length, read from the room settle starts from: a run that never
+  // completes anything is called exactly that many times, whatever the room's size.
+  it.each<{ name: string; config?: RoomConfig; room: Room<S>; pending: number }>([
+    { name: 'one send', room: live([open('a')], [to('a', '1')], armed(1)), pending: 1 },
+    {
+      name: 'close, greet, two sends and setAlarm',
+      room: live([stale('a'), greeting('b'), open('c')], [to('c', '1'), to('c', '2')], NONE),
+      pending: 5,
+    },
+    { name: '300 closes', room: live(manyStale(300), [], UNKNOWN), pending: 300 },
+    {
+      name: '6 000 sends (bound 12 000, above a fixed 10 000 cap)',
+      room: live(
+        many(1),
+        Array.from({ length: 6_000 }, (_, i) => to('s0', `${i}`)),
+        armed(1),
+      ),
+      pending: 6_000,
+    },
+  ])(
+    'derives the bound from fx(room): $name',
+    ({ config = alarmConfig, room, pending }) => {
+      const machine = createRoomMachine<S>(config);
+      expect(machine.fx(room)).toHaveLength(pending);
+      let calls = 0;
+      // a completion for a socket the room does not know: it removes nothing
+      const stuck = () => {
+        calls++;
+        return { kind: 'sent', socket: 'nobody' } as const;
+      };
+      expect(() => settle(room, machine, stuck)).toThrow(new RoomDidNotSettleError(2 * pending));
+      expect(calls).toBe(2 * pending);
+    },
+    60_000,
+  );
+
+  // The bound is tight: when every send fails, n sends take exactly 2n steps (send, close).
+  it.each([1, 2, 50])('uses the whole bound when all %i sends fail', (n) => {
+    const machine = createRoomMachine<S>(offConfig);
+    const room = machine.transition(live(many(n), [], NONE), { kind: 'published', data: 'x', target: everyone });
+    expect(machine.fx(room)).toHaveLength(n);
+    let steps = 0;
+    const settled = settle(room, machine, (effect) => {
+      steps++;
+      return failSends(effect);
+    });
+    expect(steps).toBe(2 * n);
+    expect(settled).toEqual(idle(NONE));
+  });
 
   it('by default allows one step per pending effect, and a room that empties keeps its alarm', () => {
     const machine = createRoomMachine<S>(alarmConfig);

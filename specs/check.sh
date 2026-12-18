@@ -25,6 +25,8 @@ check violation bugRearm noRearmWhenEmpty
 check violation bugCloseReply peerClosesAnswered
 check violation bugSendNoClose failedSendClosed
 check violation bugGreetNoClose greetFailureCloses
+check violation bugFixedBound settles
+check violation bugOneStep settles
 for w in witnessFailWithDelivery witnessStaleClosed witnessWakeWithSockets witnessClientRelayed witnessAlarmSendsToStale witnessLateGreetFailure; do
   check violation correctRelayAlarm "$w"
 done

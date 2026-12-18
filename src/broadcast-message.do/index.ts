@@ -4,6 +4,7 @@ import {
   type Alarm,
   DEFAULT_INTERVAL,
   DEFAULT_TIMEOUT,
+  RoomDidNotSettleError,
   type RoomEffect,
   type RoomEvent,
   type Snapshot,
@@ -173,6 +174,9 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
 
   // One synchronous loop for every handler: rebuild, apply the event, run fx to a fixpoint.
   // Nothing is awaited in between, so no other event can observe a half-settled room.
+  // The settle bound (2 * fx(room).length) grows with the room; hitting it means a modelling
+  // bug, which is logged rather than thrown out of an RPC or a WebSocket handler. Every effect
+  // already run stays done, and the next event rebuilds the room from the runtime.
   private dispatch(event: RoomEvent<WebSocket>, alarm: Alarm): void {
     const machine = createRoomMachine<WebSocket>(
       toRoomConfig({
@@ -183,7 +187,12 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
         timeout: this.TIMEOUT,
       }),
     );
-    settle(machine.transition(rebuild(this.snapshot(alarm)), event), machine, (effect) => this.run(effect));
+    try {
+      settle(machine.transition(rebuild(this.snapshot(alarm)), event), machine, (effect) => this.run(effect));
+    } catch (error) {
+      if (!(error instanceof RoomDidNotSettleError)) throw error;
+      console.error('durabcast: room did not settle', error);
+    }
   }
 
   private run(effect: RoomEffect<WebSocket>): RoomEvent<WebSocket> {

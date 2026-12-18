@@ -194,8 +194,9 @@ private snapshot(alarm: Alarm): Snapshot<WebSocket> // ctx.getWebSockets() + des
 private dispatch(event: RoomEvent<WebSocket>, alarm: Alarm): void
 // ONE synchronous loop, used by every handler; nothing is awaited between rebuild and settle:
 //   let room = transition(rebuild(snapshot(alarm)), event);
-//   for (let i = 0; i < 10_000; i++) { const [e] = fx(room); if (!e) return; room = transition(room, run(e)); }
-//   throw new RoomDidNotSettleError();   // named error class
+//   const bound = 2 * fx(room).length;   // sized to the room, never a constant (§5.5)
+//   for (let i = 0; i < bound; i++) { const [e] = fx(room); if (!e) return; room = transition(room, run(e)); }
+//   throw new RoomDidNotSettleError(bound);   // caught and logged by dispatch
 ```
 
 What each handler knows about the alarm before it calls `dispatch`:
@@ -371,10 +372,10 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   that workerd's `ws.close()` rejects to 1000. Probed in workerd (kept as an e2e table): it
   rejects < 1000, > 4999 and **1004**, 1005, 1006, 1015; it accepts 1016–2999. The plan's list
   missed 1004.
-- `settle`'s default bound is `2 * fx(room).length + 1`: `sendFailed` swaps its `send` for a
-  `close`, so each send can cost two steps (one socket whose send fails in a room that then
-  empties: send, close, deleteAlarm). The spec's fixed `MAX_EFFECTS` does not model this bound;
-  unit tests do ("settles when every send fails", "two steps per send").
+- `settle`'s default bound is `2 * fx(room).length` (it was `+ 1` while the room still deleted
+  its alarm): `sendFailed` swaps its `send` for a `close`, so each send can cost two steps. The
+  spec models this bound since §5.5; unit tests do too ("settles when every send fails", "two
+  steps per send").
 - `closeDone` still drops any delivery left for the socket (unreachable: a `closing` conn has none).
 - Driver: `send` / `close` in `try`; `webSocketError` logs, then dispatches `errored`.
 - `specs/room.qnt` already modelled #24 (`SendFailed`, `Errored`, `upsertClosing`, `closeRt`), so
@@ -419,6 +420,24 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   unchanged. `pnpm spec:check` gives the same 14 verdicts.
 - Mutator on the diff against `origin/main`: score 1.0 (435 killed, 1 timeout, 6 ignored, 0 gaps). The `alarm` and `off`
   negative-control rows keep `kind === 'lazy'` → `true` from surviving.
+
+## 5.5 Settle bound scales with the room (security review)
+
+- A review flagged a fixed 10 000-step cap, which would abort a broadcast mid-delivery in a room
+  with more than 10 000 sockets. The branch already used `2 * fx(room).length`; this pins it.
+- Unit: one broadcast to 12 000 sockets delivers to every socket with no `RoomDidNotSettleError`
+  (replaces the 10 001 case, 60 s timeout). A table with a `run` that completes nothing shows the
+  bound is read from `fx(room)`: `run` is called exactly `2 * fx(room).length` times, including a
+  row whose bound is 12 000. With every send failing, n sends use exactly `2n` steps, so the
+  factor 2 is tight.
+- Driver: `dispatch` catches `RoomDidNotSettleError`, logs `durabcast: room did not settle` and
+  returns; any other error is rethrown. Before, it escaped `broadcast()` (rejecting the caller's
+  RPC), the WebSocket handlers, `alarm()` and `createRoom`. e2e covers each handler and an RPC
+  `stub.broadcast()` with `run` stubbed to never complete.
+- Spec: `settle` folds `2 * fx(room).length` steps instead of the fixed `MAX_EFFECTS = 24`, so
+  `settles` now means "terminates within bound(state)". Two bug instances: `bugFixedBound` (a cap
+  of 2 for a 3-socket room) and `bugOneStep` (`fx(room).length`) both violate `settles`.
+  `pnpm spec:check`: 20 verdicts, all as expected.
 
 ## 6. Open decisions for the user
 

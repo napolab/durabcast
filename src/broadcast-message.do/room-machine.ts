@@ -411,7 +411,8 @@ export class RoomDidNotSettleError extends Error {
 // `sendFailed` swaps its `send` for one `close` of that socket (#24) and `greetFailed` swaps
 // its `greet` for one `close` (#26). So a room settles within `2 * fx(room).length` steps
 // (see the "settles" table tests); the bound, sized to the room, only turns a modelling bug
-// into an error.
+// into an error, which the driver logs. Never a constant: a fixed cap would stop a broadcast
+// to a room larger than it mid-delivery (specs/room.qnt: bugFixedBound).
 export const settle = <S>(
   room: Room<S>,
   machine: RoomMachine<S>,

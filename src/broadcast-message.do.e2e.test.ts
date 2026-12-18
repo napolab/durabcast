@@ -1,8 +1,13 @@
 import { SELF, env, listDurableObjectIds, runInDurableObject } from 'cloudflare:test';
 import { vi } from 'vitest';
-import { BroadcastMessage, type BroadcastMessageOptions, type WebSocketAttachment } from './broadcast-message.do';
+import {
+  BroadcastMessage,
+  type BroadcastMessageOptions,
+  RoomDidNotSettleError,
+  type WebSocketAttachment,
+} from './broadcast-message.do';
 import type { InternalBroadcastMessage } from './broadcast-message.do/internal';
-import { closeFrame } from './broadcast-message.do/room-machine';
+import { type RoomEffect, type RoomEvent, closeFrame } from './broadcast-message.do/room-machine';
 
 describe('BroadcastMessage Durable Object', () => {
   beforeEach(() => {
@@ -1143,5 +1148,99 @@ describe('BroadcastMessage autoCloseStrategy (#23)', () => {
       expect(count).toBe(0);
     });
     expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBe(at);
+  });
+});
+
+// The settle bound only turns a modelling bug into an error. The driver must not let that error
+// escape a handler: a throw out of broadcast() would reject the caller's RPC, and a throw out
+// of webSocketMessage / webSocketClose / webSocketError / alarm() would fail the event.
+describe('BroadcastMessage driver survives RoomDidNotSettleError', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  type Driven = InternalBroadcastMessage & { run(effect: RoomEffect<WebSocket>): RoomEvent<WebSocket> };
+  // A run that completes nothing, so the room can never settle (a stand-in for a modelling bug).
+  const neverSettle = (instance: InternalBroadcastMessage) => {
+    const run = vi.spyOn(instance as Driven, 'run').mockReturnValue({ kind: 'alarmFired' });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    return { run, error };
+  };
+  const expectLoggedOnce = (error: ReturnType<typeof neverSettle>['error'], bound: number) => {
+    const logged = error.mock.calls.filter(([message]) => message === 'durabcast: room did not settle');
+    expect(logged).toEqual([['durabcast: room did not settle', new RoomDidNotSettleError(bound)]]);
+    expect(logged[0][1]).toBeInstanceOf(RoomDidNotSettleError);
+  };
+
+  it.each<{ name: string; handle: (instance: InternalBroadcastMessage, ws: WebSocket) => unknown }>([
+    { name: 'broadcast', handle: (instance) => instance.broadcast('x') },
+    { name: 'webSocketMessage', handle: (instance, ws) => instance.webSocketMessage?.(ws, 'x') },
+    { name: 'webSocketClose', handle: (instance, ws) => instance.webSocketClose(ws, 4000, 'bye', true) },
+    { name: 'webSocketError', handle: (instance, ws) => instance.webSocketError(ws, new Error('boom')) },
+  ])('$name logs it and does not throw', async ({ handle }) => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [ws] = state.getWebSockets();
+      const { run, error } = neverSettle(instance);
+
+      expect(() => handle(instance, ws)).not.toThrow();
+
+      // one pending effect (send or close) → bound 2
+      expect(run).toHaveBeenCalledTimes(2);
+      expectLoggedOnce(error, 2);
+    });
+  });
+
+  it('alarm() logs it and resolves', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      await instance.createRoom('room1', 'user1');
+      const { error } = neverSettle(instance);
+
+      // alarm() sees no stored alarm: the open socket wants a setAlarm → bound 2
+      await expect(instance.alarm()).resolves.toBeUndefined();
+      expectLoggedOnce(error, 2);
+    });
+  });
+
+  it('createRoom logs it and still returns the client socket', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      const { error } = neverSettle(instance);
+
+      // greet + setAlarm → bound 4
+      await expect(instance.createRoom('room1', 'user1')).resolves.toBeInstanceOf(WebSocket);
+      expectLoggedOnce(error, 4);
+    });
+  });
+
+  it('a broadcast over RPC resolves', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    const error = await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      await instance.createRoom('room1', 'user1');
+      return neverSettle(instance).error;
+    });
+
+    const rpc = stub as unknown as { broadcast(message: string): Promise<void> };
+    await expect(rpc.broadcast('x')).resolves.toBeUndefined();
+
+    expectLoggedOnce(error, 2);
+  });
+
+  it('rethrows any other error', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      await instance.createRoom('room1', 'user1');
+      vi.spyOn(instance as Driven, 'run').mockImplementation(() => {
+        throw new TypeError('driver bug');
+      });
+
+      expect(() => instance.broadcast('x')).toThrow(TypeError);
+    });
   });
 });

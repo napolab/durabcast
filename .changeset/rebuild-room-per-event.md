@@ -8,4 +8,4 @@ Rebuild the room from `ctx.getWebSockets()` on every event instead of mirroring 
 - `alarm()` now also auto-closes stale sockets that were accepted outside `createRoom`, and closes them with code `1000` and reason `"idle timeout"` (previously `close()` without a code).
 - `broadcast()` skips sockets the server has already closed (`readyState` is no longer `OPEN`) instead of throwing `Can't call WebSocket send() after close()`.
 - As before, the room never deletes the alarm (it may be a subclass's own): when the last socket closes, the scheduled alarm still fires once, closes nothing and does not re-arm.
-- New export: `RoomDidNotSettleError` (thrown only if the automaton fails to settle, which indicates a bug).
+- New export: `RoomDidNotSettleError`. It signals that the automaton failed to settle (a bug); the driver logs it instead of throwing it out of a handler.

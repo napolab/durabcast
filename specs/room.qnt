@@ -38,6 +38,10 @@
 //     "deleteOnIdle"        an empty room deletes the alarm, also from a sync handler
 //                           that only knows it as Unknown (deletes a subclass's alarm)
 //     "rearmEmpty"          an alarm firing on an empty room re-arms (wakes forever)
+//     "fixedBound"          settle is capped at a constant (FIXED_BOUND), not 2 * fx(room).length:
+//                           a broadcast to a room larger than the cap stops mid-delivery
+//     "oneStepPerEffect"    settle is capped at fx(room).length: too small once a send or
+//                           greet fails and swaps itself for a close (why the factor is 2)
 //
 // Invariants (must hold on every correct* instance)
 //   ignoreNoClientFrames  in ignore mode no client frame is ever sent to anyone
@@ -58,7 +62,9 @@
 //                         longer than TIMEOUT + INTERVAL (alarm fires on time)
 //   staleNeverReceives    lazy strategy + autoClose: no send to a stale socket
 //   lazyNeverWakes        lazy strategy: the alarm never wakes the object
-//   settles               after every handler fx(room) is empty
+//   settles               every handler settles within bound(state) = 2 * fx(room).length
+//                         steps, fx(room) taken right after its event (settle runs exactly
+//                         that many steps, then fx(room) must be empty)
 //   safety                conjunction of the above
 //
 // Reachability witnesses (VIOLATED BY DESIGN; a violation proves the guarded
@@ -86,13 +92,18 @@
 //   ... --main=bugCloseReply   --invariant=peerClosesAnswered
 //   ... --main=bugSendNoClose  --invariant=failedSendClosed
 //   ... --main=bugGreetNoClose --invariant=greetFailureCloses
+//   ... --main=bugFixedBound   --invariant=settles
+//   ... --main=bugOneStep      --invariant=settles
 //   # witnesses (must be violated):
 //   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale|witnessLateGreetFailure>
 //   ... --main=correctIgnoreLazy --invariant=<witnessStaleClosed|witnessLazyUnbounded>
 //
 // Results (2026-12-18, quint 0.35.0, --max-steps=30 --max-samples=10000 --seed=1):
 //   safety: [ok] on correctRelayAlarm, correctIgnoreLazy, correctIgnoreOff
-//           (every trace reaches 31 states: no deadlock)
+//           (every trace reaches 31 states: no deadlock); `settles` now runs settle for
+//           exactly 2 * fx(room).length steps, so it holds only within that bound
+//   bugFixedBound / bugOneStep: `settles` [violation] (a constant cap, or one step per
+//           effect, is too small)
 //   bug instances and all witnesses: [violation] as expected
 
 module room {
@@ -106,7 +117,7 @@ module room {
   pure val TIMEOUT = 3
   pure val INTERVAL = 2
   pure val MAX_TIME = 14
-  pure val MAX_EFFECTS = 24
+  pure val FIXED_BOUND = 2 // bug "fixedBound" only
 
   pure val MANAGE_ALARM = AUTO_CLOSE and STRATEGY == "alarm"
   pure val LAZY_SWEEP = AUTO_CLOSE and STRATEGY == "lazy"
@@ -352,8 +363,17 @@ module room {
     | DeleteAlarm => { ...w, alarm: NoAlarm, room: transition(w.room, AlarmDeleted) }
   }
 
+  // The bound is derived from the room, as in room-machine.ts: 2 * fx(room).length steps
+  // (a send or greet may swap itself for one close). `settles` therefore checks that every
+  // handler terminates within bound(state). Bug "fixedBound" caps it at a constant smaller
+  // than a full room needs (the fixed 10 000 cap a review flagged, scaled down to 3 sockets).
+  pure def settleBound(r: Room): int =
+    if (BUG == "fixedBound") FIXED_BOUND
+    else if (BUG == "oneStepPerEffect") fx(r).length()
+    else 2 * fx(r).length()
+
   pure def settle(w: World, failing: Set[int], rejecting: Set[int], t: int): World =
-    range(0, MAX_EFFECTS).foldl(w, (acc, _) => {
+    range(0, settleBound(w.room)).foldl(w, (acc, _) => {
       val effs = fx(acc.room)
       if (effs.length() == 0) acc else runEffect(acc, effs.head(), failing, rejecting, t)
     })
@@ -651,4 +671,12 @@ module bugSendNoClose {
 
 module bugGreetNoClose {
   import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "noCloseOnGreetFail").*
+}
+
+module bugFixedBound {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "fixedBound").*
+}
+
+module bugOneStep {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "oneStepPerEffect").*
 }
