@@ -2,20 +2,20 @@
   "$schema": "https://biomejs.dev/schemas/1.8.3/schema.json",
   "organizeImports": {
     "enabled": true,
-    "ignore": [".wrangler", "dist"]
+    "ignore": [".wrangler", "dist", ".mutator"]
   },
   "linter": {
     "enabled": true,
     "rules": {
       "recommended": true
     },
-    "ignore": [".wrangler", "dist", "worker-configuration.d.ts"]
+    "ignore": [".wrangler", "dist", ".mutator", "worker-configuration.d.ts"]
   },
   "formatter": {
     "indentStyle": "space",
     "indentWidth": 2,
     "lineWidth": 120,
-    "ignore": [".wrangler", "dist", "worker-configuration.d.ts"]
+    "ignore": [".wrangler", "dist", ".mutator", "worker-configuration.d.ts"]
   },
   "javascript": {
     "formatter": {
