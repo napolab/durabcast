@@ -439,6 +439,45 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   of 2 for a 3-socket room) and `bugOneStep` (`fx(room).length`) both violate `settles`.
   `pnpm spec:check`: 20 verdicts, all as expected.
 
+## 5.6 Automatic retries: `retryable()` and `idempotencyKey`
+
+- `broadcast(message, { idempotencyKey?, uid?, excludes? })`. The room state gains
+  `recent: RecentKeys` on both variants: `unknown` (the handler did not read the keys) |
+  `stored { keys }` | `unsaved { keys }` (oldest first, at most `MAX_RECENT_KEYS = 256`).
+  `Snapshot.recent` carries it into `rebuild`.
+- New event `publishedOnce { data, target, key }`: keys `unknown` → same room (the driver always
+  reads them first); key among the keys → same room (no sweep, no delivery, no write); otherwise
+  the key is appended (oldest evicted) as `unsaved` and, on `live`, the message is published as
+  `published` does (lazy sweep, then enqueue). On `idle` the key is still remembered. New event
+  `remembered`: `unsaved` → `stored`, otherwise the same room. Every other edge keeps `recent`.
+- New effect `remember { keys }`, **first** in `fx` on both variants (so `fx(idle)` is no
+  longer always `[]`): the driver issues `ctx.storage.put(RECENT_KEYS_STORAGE_KEY, keys)` without
+  awaiting, before any send, so the output gate holds the sends and the RPC reply until the key
+  is durable. The settle bound is unchanged: `remembered` removes `remember` and adds nothing.
+- Driver: a keyed `broadcast` awaits `ctx.storage.get` (the input gate stays closed, as for
+  `getAlarm()` in `createRoom`), then dispatches with `recent: stored`; every other handler
+  passes `unknown`, so it never writes the keys. Without a key `broadcast` stays synchronous; the
+  return type is `void | Promise<void>` so that `void` overrides still compile (decision, instead
+  of a cache loaded in `blockConcurrencyWhile` or `ctx.storage.kv`, which needs SQLite-backed
+  objects).
+- `static { retryable(BroadcastMessage.prototype.broadcast) }` from `cloudflare:durable-objects`.
+  The module exists from workerd `1.20260930.1` and `@cloudflare/workers-types`
+  `5.20260930.1` (bisected); it does not depend on the compatibility date (e2e runs with
+  `2024-07-18`). The dev Wrangler moved to `^4.171.0` so that `wrangler types` emits the module;
+  the new types made `DurableObjectState` generic, so `ctx` is declared `DurableObjectState<{}>`.
+  Pinned in e2e: after a marked `broadcast` on a stub, an unmarked method and `fetch` on the
+  same stub still run (separate calls are separate RPC sessions).
+- Spec: `Keys = KeysUnknown | KeysStored | KeysUnsaved`, `PublishedOnce`, `Remembered`,
+  `Remember`, a durable `storedKeys` (kept by `hibernate`), `KEYS = {1,2,3}` with
+  `MAX_KEYS = 2` so eviction happens. Invariants `onceDelivered` (against a reference window
+  `recentKeys`, not the room's own list) and `syncLeavesKeys`; bug instances `bugNoDedup`,
+  `bugNoRemember` (`onceDelivered`) and `bugWipeKeys` (`syncLeavesKeys`); witnesses
+  `witnessDuplicateSuppressed` and `witnessKeyEvicted`. `witnessLazyUnbounded` now needs about
+  19 000 samples at seed 1, so `check.sh` runs it with 40 000. 25 verdicts, all as expected.
+- Mutator: 100 % on the diff (466 killed, 1 timeout, 6 accepted). `acceptKey` is a conditional
+  rather than a switch: with a switch, `case 'unknown'` → `case ''` was an equivalent mutant (the
+  `never` default returns the same value).
+
 ## 6. Open decisions for the user
 
 1. **`sessions`.** A deprecated getter (TS2610 for subclasses that redeclare it) or plain

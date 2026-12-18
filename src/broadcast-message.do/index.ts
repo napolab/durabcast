@@ -1,9 +1,11 @@
+import { retryable } from 'cloudflare:durable-objects';
 import { DurableObject } from 'cloudflare:workers';
 import { createApp } from './app';
 import {
   type Alarm,
   DEFAULT_INTERVAL,
   DEFAULT_TIMEOUT,
+  type RecentKeys,
   RoomDidNotSettleError,
   type RoomEffect,
   type RoomEvent,
@@ -20,8 +22,18 @@ import {
 import type { Env } from 'hono';
 import type { BroadcastMessageOptions, BroadcastOptions, WebSocketAttachment } from './types';
 
+// The ctx.storage key of the recent idempotency keys (the newest MAX_RECENT_KEYS, oldest first).
+export const RECENT_KEYS_STORAGE_KEY = 'durabcast:recent-idempotency-keys';
+
 type BroadcastMessageAppType = ReturnType<typeof createApp>;
 class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']> {
+  // Automatic retries: the runtime may run broadcast() again when the connection drops after
+  // the call reached the object. Exactly-once per idempotencyKey, at-least-once without one.
+  // The mark is on this function: an override in a subclass must call retryable() itself.
+  static {
+    retryable(BroadcastMessage.prototype.broadcast);
+  }
+
   protected options: BroadcastMessageOptions = {
     clientMessages: 'relay',
     autoClose: true,
@@ -67,8 +79,15 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     createRoom: this.createRoom.bind(this),
   });
 
+  // Public, typed as the base class's own `ctx` (DurableObjectState<{}>): workers-types made
+  // the state generic over its props (before retryable(), which this class needs anyway), so a
+  // plain DurableObjectState (props unknown) no longer fits the base. The constructor still
+  // takes what the runtime passes, as the base does.
+  // biome-ignore lint/complexity/noBannedTypes: the base class's default Props
+  public declare ctx: DurableObjectState<{}>;
+
   constructor(
-    public ctx: DurableObjectState,
+    ctx: DurableObjectState,
     public env: E['Bindings'],
   ) {
     super(ctx, env);
@@ -112,9 +131,30 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
    */
   protected onConnect(ws: WebSocket, attachment: WebSocketAttachment): void | Promise<void> {}
 
-  broadcast(message: string | ArrayBuffer, options: BroadcastOptions = {}): void {
-    const { excludes = [], uid = [] } = options;
-    this.dispatch({ kind: 'published', data: message, target: { uid, excludes } }, { kind: 'unknown' });
+  /**
+   * Sends `message` to every open socket in the room, or to those `options.uid` /
+   * `options.excludes` select.
+   *
+   * With `options.idempotencyKey`, a key the room has seen among its last 256 keys delivers
+   * nothing, so a call the runtime retries is delivered once. The keys are kept in
+   * `ctx.storage` (`RECENT_KEYS_STORAGE_KEY`), and the call returns a promise because it reads
+   * them first. Without a key the call is synchronous, and a retried call delivers again.
+   */
+  broadcast(message: string | ArrayBuffer, options: BroadcastOptions = {}): void | Promise<void> {
+    const { excludes = [], uid = [], idempotencyKey } = options;
+    const target = { uid, excludes };
+    if (idempotencyKey === undefined) {
+      this.dispatch({ kind: 'published', data: message, target }, { kind: 'unknown' });
+      return;
+    }
+    // Storage I/O keeps the input gate closed, so no other event interleaves before dispatch.
+    return this.ctx.storage.get<string[]>(RECENT_KEYS_STORAGE_KEY).then((keys) => {
+      this.dispatch(
+        { kind: 'publishedOnce', data: message, target, key: idempotencyKey },
+        { kind: 'unknown' },
+        { kind: 'stored', keys: keys ?? [] },
+      );
+    });
   }
 
   isAliveSocket(ws: WebSocket): boolean {
@@ -155,10 +195,11 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
 
   // ---- driver: the only impure part of the room (see ./room-machine.ts)
 
-  private snapshot(alarm: Alarm): Snapshot<WebSocket> {
+  private snapshot(alarm: Alarm, recent: RecentKeys): Snapshot<WebSocket> {
     return {
       now: Date.now(),
       alarm,
+      recent,
       sockets: this.ctx.getWebSockets().map((socket) => {
         const attachment: WebSocketAttachment = socket.deserializeAttachment();
         return {
@@ -177,7 +218,9 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   // The settle bound (2 * fx(room).length) grows with the room; hitting it means a modelling
   // bug, which is logged rather than thrown out of an RPC or a WebSocket handler. Every effect
   // already run stays done, and the next event rebuilds the room from the runtime.
-  private dispatch(event: RoomEvent<WebSocket>, alarm: Alarm): void {
+  // `recent`: only a keyed broadcast reads the idempotency keys; every other handler leaves
+  // them unknown, and the room then never writes them.
+  private dispatch(event: RoomEvent<WebSocket>, alarm: Alarm, recent: RecentKeys = { kind: 'unknown' }): void {
     const machine = createRoomMachine<WebSocket>(
       toRoomConfig({
         clientMessages: this.CLIENT_MESSAGES,
@@ -188,7 +231,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
       }),
     );
     try {
-      settle(machine.transition(rebuild(this.snapshot(alarm)), event), machine, (effect) => this.run(effect));
+      settle(machine.transition(rebuild(this.snapshot(alarm, recent)), event), machine, (effect) => this.run(effect));
     } catch (error) {
       if (!(error instanceof RoomDidNotSettleError)) throw error;
       console.error('durabcast: room did not settle', error);
@@ -227,6 +270,11 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
         return { kind: 'closeDone', socket: effect.socket };
       // Storage writes are ordered and the output gate holds outgoing messages until they are
       // durable, so the completion is dispatched without awaiting.
+      case 'remember':
+        this.ctx.storage
+          .put(RECENT_KEYS_STORAGE_KEY, effect.keys)
+          .catch((error: unknown) => console.error('durabcast: remembering idempotency keys failed', error));
+        return { kind: 'remembered' };
       case 'setAlarm':
         this.ctx.storage
           .setAlarm(effect.at)
@@ -240,7 +288,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   }
 }
 
-export { RoomDidNotSettleError } from './room-machine';
+export { MAX_RECENT_KEYS, RoomDidNotSettleError } from './room-machine';
 export {
   BroadcastMessage,
   type BroadcastMessageOptions,

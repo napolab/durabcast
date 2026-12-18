@@ -21,7 +21,7 @@ export interface InternalBroadcastMessage extends DurableObject {
   onConnect(ws: WebSocket, attachment: WebSocketAttachment): void | Promise<void>;
 
   // public methods
-  broadcast(message: string, options?: BroadcastOptions): void;
+  broadcast(message: string, options?: BroadcastOptions): void | Promise<void>;
   isAliveSocket(ws: WebSocket): boolean;
   alarm(): Promise<void>;
   webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): void;

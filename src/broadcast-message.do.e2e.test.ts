@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 import {
   BroadcastMessage,
   type BroadcastMessageOptions,
+  RECENT_KEYS_STORAGE_KEY,
   RoomDidNotSettleError,
   type WebSocketAttachment,
 } from './broadcast-message.do';
@@ -1242,5 +1243,175 @@ describe('BroadcastMessage driver survives RoomDidNotSettleError', () => {
 
       expect(() => instance.broadcast('x')).toThrow(TypeError);
     });
+  });
+});
+
+// Automatic retries: the runtime may run a retryable() broadcast again after a dropped
+// connection. With an idempotencyKey the room delivers once per key (the recent keys live in
+// ctx.storage); without one a retry delivers again (at-least-once).
+describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const connect = async (stub: DurableObjectStub, uid: string) => {
+    const res = await stub.fetch(`http://localhost/rooms/room1?uid=${uid}`, { headers: { Upgrade: 'websocket' } });
+    const client = res.webSocket;
+    if (client === null) throw new Error('no websocket');
+    client.accept();
+    const received: unknown[] = [];
+    client.addEventListener('message', (event) => received.push(event.data));
+    return { client, received };
+  };
+  type Rpc = { broadcast(message: string, options?: { idempotencyKey?: string; uid?: string[] }): Promise<void> };
+
+  it.each([
+    { name: 'the same key twice delivers once', keys: ['k', 'k'], sends: 1 },
+    { name: 'two keys deliver twice', keys: ['k', 'j'], sends: 2 },
+    { name: 'no key delivers twice (at-least-once)', keys: [undefined, undefined], sends: 2 },
+  ])('$name', async ({ keys, sends }) => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+
+      for (const idempotencyKey of keys) await instance.broadcast('hello', { idempotencyKey });
+
+      expect(server.send).toHaveBeenCalledTimes(sends);
+    });
+  });
+
+  it('without a key, broadcast stays synchronous', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+
+      expect(instance.broadcast('hello')).toBeUndefined();
+      expect(server.send).toHaveBeenCalledWith('hello');
+    });
+  });
+
+  it('stores the recent keys, newest last, under durabcast:recent-idempotency-keys', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.broadcast('a', { idempotencyKey: 'k1' });
+      await instance.broadcast('b', { idempotencyKey: 'k2' });
+      instance.broadcast('c');
+
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual(['k1', 'k2']);
+      expect(RECENT_KEYS_STORAGE_KEY).toBe('durabcast:recent-idempotency-keys');
+    });
+  });
+
+  it('remembers at most 256 keys: the oldest is forgotten', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      for (let i = 0; i <= 256; i++) await instance.broadcast('x', { idempotencyKey: `k${i}` });
+      const keys = await state.storage.get<string[]>(RECENT_KEYS_STORAGE_KEY);
+      expect(keys).toHaveLength(256);
+      expect(keys?.[0]).toBe('k1');
+      expect(keys?.at(-1)).toBe('k256');
+
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+      await instance.broadcast('x', { idempotencyKey: 'k1' });
+      expect(server.send).not.toHaveBeenCalled();
+      await instance.broadcast('x', { idempotencyKey: 'k0' });
+      expect(server.send).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('a key used on an empty room is still remembered: a retry after a connect delivers nothing', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.broadcast('hello', { idempotencyKey: 'k' });
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+
+      await instance.broadcast('hello', { idempotencyKey: 'k' });
+
+      expect(server.send).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a fresh instance over the same storage (hibernation) remembers the key', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+      await instance.broadcast('hello', { idempotencyKey: 'k' });
+
+      const fresh = new BroadcastMessage(state, env) as unknown as InternalBroadcastMessage;
+      await fresh.broadcast('hello', { idempotencyKey: 'k' });
+
+      expect(server.send).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('over RPC from getByName with retry options, a repeated key reaches the client once', async () => {
+    const name = `retry-${crypto.randomUUID()}`;
+    const stub = env.BROADCAST_MESSAGE.getByName(name, { retry: { maxRetries: 2, timeoutMs: 1_000 } });
+    const { client, received } = await connect(stub, 'user1');
+    const rpc = stub as unknown as Rpc;
+
+    await rpc.broadcast('once', { idempotencyKey: 'k' });
+    await rpc.broadcast('once', { idempotencyKey: 'k' });
+    await rpc.broadcast('again');
+    await rpc.broadcast('again');
+
+    await vi.waitFor(() => expect(received).toHaveLength(3));
+    expect(received).toEqual(['once', 'again', 'again']);
+    client.close();
+  });
+
+  it('the example Worker passes the Idempotency-Key header as the key', async () => {
+    const roomId = `worker-${crypto.randomUUID()}`;
+    const res = await SELF.fetch(`http://localhost/rooms/${roomId}?uid=user1`, { headers: { Upgrade: 'websocket' } });
+    const client = res.webSocket;
+    if (client === null) throw new Error('no websocket');
+    client.accept();
+    const received: unknown[] = [];
+    client.addEventListener('message', (event) => received.push(event.data));
+    const post = (message: string, key: string) =>
+      SELF.fetch(`http://localhost/rooms/${roomId}/broadcast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+        body: JSON.stringify({ message }),
+      });
+
+    expect((await post('once', 'k')).status).toBe(200);
+    expect((await post('once', 'k')).status).toBe(200);
+    expect((await post('next', 'j')).status).toBe(200);
+
+    await vi.waitFor(() => expect(received).toEqual(['once', 'next']));
+    client.close();
+  });
+
+  // retryable() is applied in a static block when the module loads (the module would not load
+  // on a runtime without cloudflare:durable-objects). workerd refuses unmarked methods later in
+  // the same RPC session of a marked one; separate calls on one stub are separate sessions, so
+  // an unmarked method (here isAliveSocket, which then fails on its null argument) and fetch
+  // still run after a marked broadcast.
+  it('after a retryable() broadcast, the same stub still runs unmarked methods and fetch', async () => {
+    const stub = env.BROADCAST_MESSAGE.getByName(`mark-${crypto.randomUUID()}`);
+    const rpc = stub as unknown as Rpc & { isAliveSocket(ws: null): Promise<boolean> };
+    await rpc.broadcast('x', { idempotencyKey: 'k' });
+
+    await expect(rpc.isAliveSocket(null)).rejects.toThrow(/deserializeAttachment/);
+    const { client } = await connect(stub, 'user1');
+    client.close();
   });
 });

@@ -9,6 +9,9 @@ export type Data = string | ArrayBuffer;
 
 export const DEFAULT_INTERVAL = 30 * 1000;
 export const DEFAULT_TIMEOUT = 60 * 1000;
+// how many idempotency keys a room remembers (the newest ones): a retried keyed broadcast is
+// delivered once while its key is among them
+export const MAX_RECENT_KEYS = 256;
 
 export type RoomConfig = {
   readonly clientMessages: 'relay' | 'ignore'; // #22
@@ -47,12 +50,22 @@ export type Alarm =
   | { readonly kind: 'armed'; readonly at: number }
   | { readonly kind: 'unknown' };
 
+// The recently processed idempotency keys (broadcast's idempotencyKey), oldest first, at most
+// MAX_RECENT_KEYS. They live in ctx.storage, so they survive hibernation and a new instance.
+// unknown: the handler did not read them (only a keyed broadcast awaits the storage read);
+// unsaved: a key was added and the `remember` effect (a put of the whole list) is pending.
+export type RecentKeys =
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'stored'; readonly keys: readonly string[] }
+  | { readonly kind: 'unsaved'; readonly keys: readonly string[] };
+
 export type Room<S> =
-  | { readonly kind: 'idle'; readonly now: number; readonly alarm: Alarm }
+  | { readonly kind: 'idle'; readonly now: number; readonly alarm: Alarm; readonly recent: RecentKeys }
   | {
       readonly kind: 'live';
       readonly now: number;
       readonly alarm: Alarm;
+      readonly recent: RecentKeys;
       readonly conns: readonly [Conn<S>, ...Conn<S>[]];
       readonly outbox: readonly Delivery<S>[];
     };
@@ -66,6 +79,9 @@ export type RoomEvent<S> =
   | { readonly kind: 'greeted'; readonly socket: S }
   | { readonly kind: 'greetFailed'; readonly socket: S } // a sync throw, or a later rejection
   | { readonly kind: 'published'; readonly data: Data; readonly target: Target<S> }
+  // broadcast(message, { idempotencyKey }): published unless the key is among the recent keys
+  | { readonly kind: 'publishedOnce'; readonly data: Data; readonly target: Target<S>; readonly key: string }
+  | { readonly kind: 'remembered' }
   | { readonly kind: 'clientMessage'; readonly socket: S; readonly data: Data }
   | { readonly kind: 'sent'; readonly socket: S }
   | { readonly kind: 'sendFailed'; readonly socket: S }
@@ -76,6 +92,7 @@ export type RoomEvent<S> =
   | { readonly kind: 'alarmSet'; readonly at: number };
 
 export type RoomEffect<S> =
+  | { readonly kind: 'remember'; readonly keys: readonly string[] } // ctx.storage.put
   | { readonly kind: 'close'; readonly socket: S; readonly code: number; readonly reason: string }
   | { readonly kind: 'greet'; readonly socket: S } // call onConnect (#26)
   | { readonly kind: 'send'; readonly socket: S; readonly data: Data }
@@ -85,6 +102,7 @@ export type RoomEffect<S> =
 export type Snapshot<S> = {
   readonly now: number;
   readonly alarm: Alarm;
+  readonly recent: RecentKeys;
   readonly sockets: readonly {
     readonly socket: S;
     readonly open: boolean; // readyState === WebSocket.OPEN
@@ -147,15 +165,23 @@ export const closeFrame = (cause: CloseCause): { readonly code: number; readonly
   }
 };
 
-const roomOf = <S>(
-  base: { readonly now: number; readonly alarm: Alarm },
-  conns: readonly Conn<S>[],
-  outbox: readonly Delivery<S>[],
-): Room<S> => {
+type Base = { readonly now: number; readonly alarm: Alarm; readonly recent: RecentKeys };
+
+const roomOf = <S>(base: Base, conns: readonly Conn<S>[], outbox: readonly Delivery<S>[]): Room<S> => {
   const [first, ...rest] = conns;
-  if (first === undefined) return { kind: 'idle', now: base.now, alarm: base.alarm };
-  return { kind: 'live', now: base.now, alarm: base.alarm, conns: [first, ...rest], outbox };
+  if (first === undefined) return { kind: 'idle', now: base.now, alarm: base.alarm, recent: base.recent };
+  return { kind: 'live', now: base.now, alarm: base.alarm, recent: base.recent, conns: [first, ...rest], outbox };
 };
+
+// A key among the recent keys (or keys that were not read): the same object, so the caller
+// returns the same room. Otherwise the key is appended, the oldest evicted past MAX_RECENT_KEYS.
+const acceptKey = (recent: RecentKeys, key: string): RecentKeys =>
+  recent.kind === 'unknown' || recent.keys.includes(key)
+    ? recent
+    : { kind: 'unsaved', keys: [...recent.keys, key].slice(-MAX_RECENT_KEYS) };
+
+const saved = (recent: RecentKeys): RecentKeys =>
+  recent.kind === 'unsaved' ? { kind: 'stored', keys: recent.keys } : recent;
 
 export const rebuild = <S>(snap: Snapshot<S>): Room<S> =>
   roomOf(
@@ -188,7 +214,7 @@ const markClosing = <S>(room: Live<S>, closing: readonly S[], cause: CloseCause)
 // webSocketClose / webSocketError: the runtime no longer lists the socket, so the rebuilt room
 // usually lacks it. It is (re)inserted as closing, so that fx still closes it (the reply).
 const upsertClosing = <S>(
-  base: { readonly now: number; readonly alarm: Alarm },
+  base: Base,
   conns: readonly Conn<S>[],
   outbox: readonly Delivery<S>[],
   socket: S,
@@ -239,6 +265,15 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
     };
   };
 
+  const publish = (room: Live<S>, data: Data, target: Target<S>): Room<S> => {
+    const { uid, excludes } = target;
+    const swept = sweep(room);
+    const targets = swept.conns.filter(
+      (conn) => isOpen(conn) && (uid.length === 0 || uid.includes(conn.uid)) && !excludes.includes(conn.socket),
+    );
+    return enqueue(swept, targets, data);
+  };
+
   const fromIdle = (room: Extract<Room<S>, { kind: 'idle' }>, event: RoomEvent<S>): Room<S> => {
     switch (event.kind) {
       case 'connected':
@@ -249,6 +284,16 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         );
       case 'alarmSet':
         return { ...room, alarm: { kind: 'armed', at: event.at } };
+      // an empty room has nobody to deliver to, but it still remembers the key, so that a
+      // retry after someone connected delivers nothing either
+      case 'publishedOnce': {
+        const recent = acceptKey(room.recent, event.key);
+        return recent === room.recent ? room : { ...room, recent };
+      }
+      case 'remembered': {
+        const recent = saved(room.recent);
+        return recent === room.recent ? room : { ...room, recent };
+      }
       case 'peerClosed':
         return upsertClosing(room, [], [], event.socket, { kind: 'peer', code: event.code, reason: event.reason });
       case 'errored':
@@ -302,13 +347,16 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         return room.conns.some((conn) => conn.socket === event.socket && conn.phase.kind !== 'closing')
           ? markClosing(room, [event.socket], { kind: 'fault' })
           : room;
-      case 'published': {
-        const { uid, excludes } = event.target;
-        const swept = sweep(room);
-        const targets = swept.conns.filter(
-          (conn) => isOpen(conn) && (uid.length === 0 || uid.includes(conn.uid)) && !excludes.includes(conn.socket),
-        );
-        return enqueue(swept, targets, event.data);
+      case 'published':
+        return publish(room, event.data, event.target);
+      // a key among the recent keys: the same room (no sweep, no delivery, no write)
+      case 'publishedOnce': {
+        const recent = acceptKey(room.recent, event.key);
+        return recent === room.recent ? room : publish({ ...room, recent }, event.data, event.target);
+      }
+      case 'remembered': {
+        const recent = saved(room.recent);
+        return recent === room.recent ? room : { ...room, recent };
       }
       // #22: relay to every open conn, the sender included (as before); ignore drops the frame
       case 'clientMessage': {
@@ -364,13 +412,17 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
     }
   };
 
+  const remembers = (recent: RecentKeys): RoomEffect<S>[] =>
+    recent.kind === 'unsaved' ? [{ kind: 'remember', keys: recent.keys }] : [];
+
   const fx = (room: Room<S>): readonly RoomEffect<S>[] => {
     switch (room.kind) {
       // An empty room never touches the alarm: it may be a subclass's own, and a sync handler
       // only knows it as 'unknown'. As on main, the next alarm() finds the room empty and does
       // not re-arm, so an empty room wakes at most once.
+      // (a keyed broadcast to an empty room still remembers its key)
       case 'idle':
-        return [];
+        return remembers(room.recent);
       case 'live': {
         const closes = room.conns.flatMap((conn): RoomEffect<S>[] =>
           conn.phase.kind === 'closing'
@@ -387,7 +439,9 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
           room.conns.some((conn) => conn.phase.kind !== 'closing')
             ? [{ kind: 'setAlarm', at: room.now + autoClose.interval }]
             : [];
-        return [...closes, ...greets, ...sends, ...alarms];
+        // remember first: the put is issued before the sends, so the output gate holds them
+        // (and the RPC reply) until the key is durable
+        return [...remembers(room.recent), ...closes, ...greets, ...sends, ...alarms];
       }
       default: {
         const _exhaustive: never = room;
@@ -407,7 +461,8 @@ export class RoomDidNotSettleError extends Error {
 }
 
 // The driver loop: run the first pending effect, feed its completion event back, until `fx`
-// is empty. Every completion event removes its own effect. It adds none, except that
+// is empty. Every completion event removes its own effect (`remembered` removes `remember`).
+// It adds none, except that
 // `sendFailed` swaps its `send` for one `close` of that socket (#24) and `greetFailed` swaps
 // its `greet` for one `close` (#26). So a room settles within `2 * fx(room).length` steps
 // (see the "settles" table tests); the bound, sized to the room, only turns a modelling bug

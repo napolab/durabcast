@@ -42,5 +42,13 @@ export type WebSocketAttachment = {
 };
 export type BroadcastOptions = {
   uid?: string[];
+  /** In-object calls only: a WebSocket cannot be sent over RPC (it is not structured-cloneable). */
   excludes?: WebSocket[];
+  /**
+   * Makes the broadcast idempotent: a key among the room's last 256 keys delivers nothing, so a
+   * call the runtime retries (automatic retries) is delivered once. Use a fresh key (e.g.
+   * `crypto.randomUUID()`) per message and reuse it only for the same message. Keep it short:
+   * the keys are stored together in one ctx.storage value.
+   */
+  idempotencyKey?: string;
 };

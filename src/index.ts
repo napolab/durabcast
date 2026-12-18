@@ -47,11 +47,15 @@ const route = app
       return { message: body.message };
     }),
     async (c) => {
-      const roomId = c.req.param('roomId');
-      const id = c.env.BROADCAST_MESSAGE.idFromName(roomId);
-      const stub = c.env.BROADCAST_MESSAGE.get(id);
+      // a stub from the namespace is retried by the runtime (automatic retries)
+      const stub = c.env.BROADCAST_MESSAGE.getByName(c.req.param('roomId'), {
+        retry: { maxRetries: 3, timeoutMs: 5_000 },
+      });
 
-      await stub.broadcast(c.req.valid('json').message);
+      // one key per message: a retried call carries the same key and delivers nothing twice
+      await stub.broadcast(c.req.valid('json').message, {
+        idempotencyKey: c.req.header('Idempotency-Key') ?? crypto.randomUUID(),
+      });
       return c.json(null, 200);
     },
   );

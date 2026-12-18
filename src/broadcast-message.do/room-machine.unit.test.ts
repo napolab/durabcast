@@ -3,6 +3,8 @@ import {
   type CloseCause,
   type Conn,
   type Delivery,
+  MAX_RECENT_KEYS,
+  type RecentKeys,
   type Room,
   type RoomConfig,
   RoomDidNotSettleError,
@@ -34,6 +36,13 @@ const NONE: Alarm = { kind: 'none' };
 const UNKNOWN: Alarm = { kind: 'unknown' };
 const armed = (at: number): Alarm => ({ kind: 'armed', at });
 
+// idempotency keys (automatic retries): unknown unless a keyed broadcast read them
+const KEYS_UNKNOWN: RecentKeys = { kind: 'unknown' };
+const stored = (...keys: string[]): RecentKeys => ({ kind: 'stored', keys });
+const unsaved = (...keys: string[]): RecentKeys => ({ kind: 'unsaved', keys });
+// k0 … k255: a full window
+const FULL = Array.from({ length: 256 }, (_, i) => `k${i}`);
+
 const open = (socket: S, lastSeenAt = 90, uid = `u${socket}`): Conn<S> => ({
   socket,
   uid,
@@ -63,16 +72,23 @@ const FAULT: CloseCause = { kind: 'fault' };
 const peer = (code: number, reason: string): CloseCause => ({ kind: 'peer', code, reason });
 const to = (socket: S, data: string): Delivery<S> => ({ socket, data });
 
-const idle = (alarm: Alarm = NONE, now = 100): Room<S> => ({ kind: 'idle', now, alarm });
+const idle = (alarm: Alarm = NONE, now = 100, recent: RecentKeys = KEYS_UNKNOWN): Room<S> => ({
+  kind: 'idle',
+  now,
+  alarm,
+  recent,
+});
 const live = (
   conns: readonly [Conn<S>, ...Conn<S>[]],
   outbox: readonly Delivery<S>[] = [],
   alarm: Alarm = NONE,
   now = 100,
+  recent: RecentKeys = KEYS_UNKNOWN,
 ): Room<S> => ({
   kind: 'live',
   now,
   alarm,
+  recent,
   conns,
   outbox,
 });
@@ -80,6 +96,8 @@ const live = (
 // Runs every effect to its completion event, as the driver does when nothing throws.
 const complete = (effect: RoomEffect<S>): RoomEvent<S> => {
   switch (effect.kind) {
+    case 'remember':
+      return { kind: 'remembered' };
     case 'close':
       return { kind: 'closeDone', socket: effect.socket };
     case 'greet':
@@ -242,16 +260,35 @@ describe('rebuild', () => {
   });
 
   it.each<{ name: string; snap: Snapshot<S>; expected: Room<S> }>([
-    { name: 'no sockets → idle', snap: { now: 7, alarm: armed(9), sockets: [] }, expected: idle(armed(9), 7) },
+    {
+      name: 'no sockets → idle',
+      snap: { now: 7, alarm: armed(9), recent: KEYS_UNKNOWN, sockets: [] },
+      expected: idle(armed(9), 7),
+    },
     {
       name: 'only non-open sockets → idle',
-      snap: { now: 7, alarm: UNKNOWN, sockets: [entry('a', false)] },
+      snap: { now: 7, alarm: UNKNOWN, recent: KEYS_UNKNOWN, sockets: [entry('a', false)] },
       expected: idle(UNKNOWN, 7),
     },
     {
       name: 'open sockets become open conns, in order, with lastSeenAt',
-      snap: { now: 7, alarm: NONE, sockets: [entry('a', true, 1), entry('b', false), entry('c', true, 2, 5)] },
+      snap: {
+        now: 7,
+        alarm: NONE,
+        recent: KEYS_UNKNOWN,
+        sockets: [entry('a', true, 1), entry('b', false), entry('c', true, 2, 5)],
+      },
       expected: live([open('a', 1), open('c', 5)], [], NONE, 7),
+    },
+    {
+      name: 'the stored keys are kept (idle)',
+      snap: { now: 7, alarm: NONE, recent: stored('k1', 'k2'), sockets: [] },
+      expected: idle(NONE, 7, stored('k1', 'k2')),
+    },
+    {
+      name: 'the stored keys are kept (live)',
+      snap: { now: 7, alarm: NONE, recent: stored('k1'), sockets: [entry('a', true, 1)] },
+      expected: live([open('a', 1)], [], NONE, 7, stored('k1')),
     },
   ])('$name', ({ snap, expected }) => {
     expect(rebuild(snap)).toEqual(expected);
@@ -714,6 +751,174 @@ const rows: Row[] = [
     event: { kind: 'connected', socket: 'b', uid: 'ub' },
     expected: live([open('a', 0), greeting('b', 100, 'ub')], [], NONE, 100),
   },
+
+  // ---- idempotency keys (broadcast's idempotencyKey; automatic retries)
+  {
+    name: 'idle + publishedOnce, keys unknown → same (the driver always reads them first)',
+    from: idle(),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'idle + publishedOnce, new key → the key is remembered (unsaved), nothing to deliver',
+    from: idle(armed(3), 100, stored('a')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: idle(armed(3), 100, unsaved('a', 'k')),
+  },
+  {
+    name: 'idle + publishedOnce, stored key → same',
+    from: idle(NONE, 100, stored('a', 'k')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'idle + publishedOnce, unsaved key → same',
+    from: idle(NONE, 100, unsaved('k')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'idle + remembered, unsaved → stored',
+    from: idle(armed(3), 100, unsaved('a', 'k')),
+    event: { kind: 'remembered' },
+    expected: idle(armed(3), 100, stored('a', 'k')),
+  },
+  {
+    name: 'idle + remembered, stored → same',
+    from: idle(NONE, 100, stored('k')),
+    event: { kind: 'remembered' },
+    expected: 'same',
+  },
+  { name: 'idle + remembered, unknown → same', from: idle(), event: { kind: 'remembered' }, expected: 'same' },
+  {
+    name: 'live + publishedOnce, keys unknown → same',
+    from: live([open('a')]),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'live + publishedOnce, new key → remembered (unsaved) and delivered like published',
+    from: live([open('a'), stale('b'), open('c')], [to('a', 'old')], armed(2), 100, stored('z')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: live(
+      [open('a'), stale('b'), open('c')],
+      [to('a', 'old'), to('a', 'x'), to('c', 'x')],
+      armed(2),
+      100,
+      unsaved('z', 'k'),
+    ),
+  },
+  {
+    name: 'live + publishedOnce, new key appended to unsaved keys, with uid and excludes',
+    from: live([open('a'), open('b'), open('c')], [], NONE, 100, unsaved('z')),
+    event: { kind: 'publishedOnce', data: 'x', target: { uid: ['ua', 'ub'], excludes: ['a'] }, key: 'k' },
+    expected: live([open('a'), open('b'), open('c')], [to('b', 'x')], NONE, 100, unsaved('z', 'k')),
+  },
+  {
+    name: 'live + publishedOnce, stored key → same: nothing delivered',
+    from: live([open('a'), open('b')], [], NONE, 100, stored('k', 'z')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'live + publishedOnce, unsaved key → same',
+    from: live([open('a')], [to('a', 'x')], NONE, 100, unsaved('k')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'lazy + publishedOnce, new key → stale conns swept before the delivery',
+    config: lazyConfig,
+    from: live([open('a', 0), open('b', 41)], [to('a', 'old')], NONE, 100, stored()),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: live([stale('a', 0), open('b', 41)], [to('b', 'x')], NONE, 100, unsaved('k')),
+  },
+  {
+    name: 'lazy + publishedOnce, seen key → same: a duplicate does not even sweep',
+    config: lazyConfig,
+    from: live([open('a', 0), open('b', 41)], [], NONE, 100, stored('k')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'publishedOnce with MAX_RECENT_KEYS - 1 keys stored → all kept, the new one last',
+    from: idle(NONE, 100, stored(...FULL.slice(1))),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'new' },
+    expected: idle(NONE, 100, unsaved(...FULL.slice(1), 'new')),
+  },
+  {
+    name: 'publishedOnce with MAX_RECENT_KEYS keys stored → the oldest is evicted',
+    from: idle(NONE, 100, stored(...FULL)),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'new' },
+    expected: idle(NONE, 100, unsaved(...FULL.slice(1), 'new')),
+  },
+  {
+    name: 'publishedOnce, an evicted key is new again',
+    from: idle(NONE, 100, stored(...FULL.slice(1), 'new')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k0' },
+    expected: idle(NONE, 100, unsaved(...FULL.slice(2), 'new', 'k0')),
+  },
+  {
+    name: 'live + remembered, unsaved → stored, conns and outbox kept',
+    from: live([open('a')], [to('a', 'x')], armed(2), 100, unsaved('k')),
+    event: { kind: 'remembered' },
+    expected: live([open('a')], [to('a', 'x')], armed(2), 100, stored('k')),
+  },
+  {
+    name: 'live + remembered, stored → same',
+    from: live([open('a')], [], NONE, 100, stored('k')),
+    event: { kind: 'remembered' },
+    expected: 'same',
+  },
+  {
+    name: 'live + remembered, unknown → same',
+    from: live([open('a')]),
+    event: { kind: 'remembered' },
+    expected: 'same',
+  },
+  // every other edge keeps the keys
+  {
+    name: 'keys kept: idle + connected',
+    from: idle(NONE, 100, unsaved('k')),
+    event: { kind: 'connected', socket: 'a', uid: 'ua' },
+    expected: live([greeting('a', 100, 'ua')], [], NONE, 100, unsaved('k')),
+  },
+  {
+    name: 'keys kept: idle + peerClosed',
+    from: idle(NONE, 100, unsaved('k')),
+    event: { kind: 'peerClosed', socket: 'a', code: 1000, reason: '' },
+    expected: live([closing('a', peer(1000, ''), 100, '')], [], NONE, 100, unsaved('k')),
+  },
+  {
+    name: 'keys kept: live + published (an unkeyed broadcast neither checks nor adds a key)',
+    from: live([open('a')], [], NONE, 100, stored('k')),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([open('a')], [to('a', 'x')], NONE, 100, stored('k')),
+  },
+  {
+    name: 'keys kept: live + sendFailed (the room empties)',
+    from: live([open('a')], [to('a', 'x')], NONE, 100, unsaved('k')),
+    event: { kind: 'sendFailed', socket: 'a' },
+    expected: live([closing('a', FAULT)], [], NONE, 100, unsaved('k')),
+  },
+  {
+    name: 'keys kept: live + closeDone of the last conn → idle',
+    from: live([closing('a', FAULT)], [], armed(1), 100, unsaved('k')),
+    event: { kind: 'closeDone', socket: 'a' },
+    expected: idle(armed(1), 100, unsaved('k')),
+  },
+  {
+    name: 'keys kept: live + greeted',
+    from: live([greeting('a')], [], NONE, 100, unsaved('k')),
+    event: { kind: 'greeted', socket: 'a' },
+    expected: live([open('a', 100)], [], NONE, 100, unsaved('k')),
+  },
+  {
+    name: 'keys kept: live + errored (upserted)',
+    from: live([open('a')], [], NONE, 100, stored('k')),
+    event: { kind: 'errored', socket: 'b' },
+    expected: live([open('a'), closing('b', FAULT, 100, '')], [], NONE, 100, stored('k')),
+  },
 ];
 
 describe('transition', () => {
@@ -749,6 +954,29 @@ describe('transition', () => {
 describe('fx', () => {
   it.each<{ name: string; config?: RoomConfig; room: Room<S>; expected: RoomEffect<S>[] }>([
     { name: 'idle, no alarm', room: idle(NONE), expected: [] },
+    // a keyed broadcast to an empty room still remembers its key
+    {
+      name: 'idle, unsaved keys → remember them',
+      room: idle(NONE, 100, unsaved('a', 'k')),
+      expected: [{ kind: 'remember', keys: ['a', 'k'] }],
+    },
+    { name: 'idle, stored keys → nothing', room: idle(NONE, 100, stored('k')), expected: [] },
+    {
+      name: 'live, unsaved keys: remember first, so the sends wait for it (output gate)',
+      room: live([greeting('a'), stale('b'), open('c')], [to('c', '1')], NONE, 100, unsaved('k')),
+      expected: [
+        { kind: 'remember', keys: ['k'] },
+        { kind: 'close', socket: 'b', code: 1000, reason: 'idle timeout' },
+        { kind: 'greet', socket: 'a' },
+        { kind: 'send', socket: 'c', data: '1' },
+        { kind: 'setAlarm', at: 130 },
+      ],
+    },
+    {
+      name: 'live, stored keys → no remember',
+      room: live([open('c')], [to('c', '1')], armed(1), 100, stored('k')),
+      expected: [{ kind: 'send', socket: 'c', data: '1' }],
+    },
     // An empty room never deletes the alarm: it may be a subclass's own (as on main, the next
     // alarm() closes nothing and does not re-arm). Unknown is the case of every sync handler.
     { name: 'idle, armed → nothing', room: idle(armed(1)), expected: [] },
@@ -1071,5 +1299,93 @@ describe('settle scales with the room', () => {
       { kind: 'send', socket: 'b', data: '1' },
     ]);
     expect(settled).toEqual(live([open('b')], [], armed(1)));
+  });
+});
+
+// automatic retries: the runtime may run broadcast() again after a dropped connection. With an
+// idempotencyKey the second run is a no-op; without one it delivers again (at-least-once).
+describe('idempotency of a keyed broadcast', () => {
+  const once = (key: string): RoomEvent<S> => ({ kind: 'publishedOnce', data: 'x', target: everyone, key });
+  const rooms: { name: string; config?: RoomConfig; room: Room<S> }[] = [
+    { name: 'idle, no keys', room: idle(NONE, 100, stored()) },
+    { name: 'live, other keys', room: live([open('a'), open('b')], [], armed(1), 100, stored('z')) },
+    {
+      name: 'live, lazy, a stale conn',
+      config: lazyConfig,
+      room: live([open('a', 0), open('b')], [], NONE, 100, stored()),
+    },
+    { name: 'live, a greeting conn', room: live([greeting('a'), open('b')], [], NONE, 100, unsaved('z')) },
+  ];
+
+  it.each(rooms)('the same event twice ⇒ the same state and fx: $name', ({ config = alarmConfig, room }) => {
+    const { transition, fx } = createRoomMachine<S>(config);
+    const first = transition(room, once('k'));
+    const second = transition(first, once('k'));
+    expect(second).toBe(first);
+    expect(fx(second)).toEqual(fx(first));
+  });
+
+  it.each(rooms)(
+    'a retry after settling delivers nothing and writes nothing: $name',
+    ({ config = alarmConfig, room }) => {
+      const machine = createRoomMachine<S>(config);
+      const settled = settle(machine.transition(room, once('k')), machine, complete);
+      const retried = machine.transition(settled, once('k'));
+      expect(retried).toBe(settled);
+      expect(machine.fx(retried)).toEqual([]);
+    },
+  );
+
+  // a retry is a new handler: the room is rebuilt from storage, which holds the key
+  it('a retry on a rebuilt room (hibernated, or a new instance) delivers nothing', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const sockets = [{ socket: 'a', open: true, uid: 'ua', connectedAt: 90, autoResponseAt: null }];
+    const rebuilt = rebuild<S>({ now: 100, alarm: armed(1), recent: stored('k'), sockets });
+    const retried = machine.transition(rebuilt, once('k'));
+    expect(retried).toBe(rebuilt);
+    expect(machine.fx(retried)).toEqual([]);
+  });
+
+  it('a different key is delivered', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const room = settle(
+      machine.transition(live([open('a')], [], armed(1), 100, stored()), once('k')),
+      machine,
+      complete,
+    );
+    expect(machine.fx(machine.transition(room, once('j')))).toEqual([
+      { kind: 'remember', keys: ['k', 'j'] },
+      { kind: 'send', socket: 'a', data: 'x' },
+    ]);
+  });
+
+  // negative control: without a key a retried broadcast delivers again
+  it('an unkeyed broadcast twice enqueues twice', () => {
+    const { transition } = createRoomMachine<S>(alarmConfig);
+    const published: RoomEvent<S> = { kind: 'published', data: 'x', target: everyone };
+    const twice = transition(transition(live([open('a')], [], armed(1)), published), published);
+    expect(twice).toEqual(live([open('a')], [to('a', 'x'), to('a', 'x')], armed(1)));
+  });
+
+  it('runs remember first, then the sends, and settles with the key stored', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const ran: RoomEffect<S>[] = [];
+    const settled = settle(
+      machine.transition(live([open('a')], [], armed(1), 100, stored('z')), once('k')),
+      machine,
+      (effect) => {
+        ran.push(effect);
+        return complete(effect);
+      },
+    );
+    expect(ran).toEqual([
+      { kind: 'remember', keys: ['z', 'k'] },
+      { kind: 'send', socket: 'a', data: 'x' },
+    ]);
+    expect(settled).toEqual(live([open('a')], [], armed(1), 100, stored('z', 'k')));
+  });
+
+  it('remembers MAX_RECENT_KEYS = 256 keys', () => {
+    expect(MAX_RECENT_KEYS).toBe(256);
   });
 });

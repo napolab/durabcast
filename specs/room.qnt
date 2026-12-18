@@ -24,6 +24,13 @@
 //   fires at its deadline; the clock ticks; the instance may hibernate.
 // * Hibernation: `hibernate` wipes `mem`, the only in-memory var. No ROOM action
 //   reads `mem` (it exists to show that nothing depends on in-memory state, #25).
+// * Idempotency keys (automatic retries): broadcast(message, { idempotencyKey }) is
+//   `publishOnce`. It awaits ctx.storage.get of the recent keys (`storedKeys`, which
+//   hibernation keeps), so the room knows them as KeysStored; every other handler knows
+//   them as KeysUnknown. A key not among them is remembered (KeysUnsaved, the Remember
+//   effect puts the newest MAX_KEYS, then Remembered) and the message is published; a key
+//   among them is the same room. A runtime retry of a call that already ran is the same
+//   action again with the same key.
 //
 // Constants (instances at the bottom)
 //   CLIENT_MODE    "relay" | "ignore"          option clientMessages (#22)
@@ -42,6 +49,10 @@
 //                           a broadcast to a room larger than the cap stops mid-delivery
 //     "oneStepPerEffect"    settle is capped at fx(room).length: too small once a send or
 //                           greet fails and swaps itself for a close (why the factor is 2)
+//     "noDedup"             a keyed broadcast is published even if its key is remembered
+//     "noRemember"          the key is kept in the room only, never put to storage: the next
+//                           handler rebuilds without it (lost, as on hibernation)
+//     "wipeKeys"            an unkeyed broadcast, which never read the keys, puts an empty list
 //
 // Invariants (must hold on every correct* instance)
 //   ignoreNoClientFrames  in ignore mode no client frame is ever sent to anyone
@@ -62,6 +73,10 @@
 //                         longer than TIMEOUT + INTERVAL (alarm fires on time)
 //   staleNeverReceives    lazy strategy + autoClose: no send to a stale socket
 //   lazyNeverWakes        lazy strategy: the alarm never wakes the object
+//   onceDelivered         a keyed broadcast whose key is among the newest MAX_KEYS accepted
+//                         keys (reference model `recentKeys`) attempts no send: a retried
+//                         keyed broadcast is delivered once while its key is in the window
+//   syncLeavesKeys        a handler that knows the keys as KeysUnknown never writes them
 //   settles               every handler settles within bound(state) = 2 * fx(room).length
 //                         steps, fx(room) taken right after its event (settle runs exactly
 //                         that many steps, then fx(room) must be empty)
@@ -78,6 +93,9 @@
 //   witnessLateGreetFailure   onConnect's promise rejects after connect settled
 //   witnessLazyUnbounded      lazy strategy: an idle room keeps a stale socket open
 //                             past TIMEOUT + INTERVAL (why staleBound is alarm-only)
+//   witnessDuplicateSuppressed  a repeated key targeting an open socket delivered nothing
+//   witnessKeyEvicted         a key evicted from the window is accepted and sent again
+//                             (exactly-once holds only within the last MAX_KEYS keys)
 //
 // Commands: specs/check.sh runs all of the below and fails on an unexpected verdict.
 //   npx -y @informalsystems/quint@0.35.0 typecheck specs/room.qnt
@@ -94,8 +112,11 @@
 //   ... --main=bugGreetNoClose --invariant=greetFailureCloses
 //   ... --main=bugFixedBound   --invariant=settles
 //   ... --main=bugOneStep      --invariant=settles
+//   ... --main=bugNoDedup      --invariant=onceDelivered
+//   ... --main=bugNoRemember   --invariant=onceDelivered
+//   ... --main=bugWipeKeys     --invariant=syncLeavesKeys
 //   # witnesses (must be violated):
-//   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale|witnessLateGreetFailure>
+//   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale|witnessLateGreetFailure|witnessDuplicateSuppressed|witnessKeyEvicted>
 //   ... --main=correctIgnoreLazy --invariant=<witnessStaleClosed|witnessLazyUnbounded>
 //
 // Results (2026-12-18, quint 0.35.0, --max-steps=30 --max-samples=10000 --seed=1):
@@ -105,6 +126,12 @@
 //   bugFixedBound / bugOneStep: `settles` [violation] (a constant cap, or one step per
 //           effect, is too small)
 //   bug instances and all witnesses: [violation] as expected
+// Idempotency keys (2026-12-18, same options; witnessLazyUnbounded with --max-samples=40000):
+//   safety (now with onceDelivered, syncLeavesKeys): [ok] on the three correct instances
+//   bugNoDedup / bugNoRemember: onceDelivered [violation]; bugWipeKeys: syncLeavesKeys [violation]
+//   witnessDuplicateSuppressed, witnessKeyEvicted: [violation] as expected. The extra action
+//   dilutes the sampler: witnessLazyUnbounded is first violated after ~19 000 samples, so
+//   check.sh runs that one check with 40 000.
 
 module room {
   const CLIENT_MODE: str
@@ -118,6 +145,9 @@ module room {
   pure val INTERVAL = 2
   pure val MAX_TIME = 14
   pure val FIXED_BOUND = 2 // bug "fixedBound" only
+  // idempotency keys: more keys than MAX_KEYS, so the bound (256 in the code) evicts
+  pure val KEYS = Set(1, 2, 3)
+  pure val MAX_KEYS = 2
 
   pure val MANAGE_ALARM = AUTO_CLOSE and STRATEGY == "alarm"
   pure val LAZY_SWEEP = AUTO_CLOSE and STRATEGY == "lazy"
@@ -132,19 +162,27 @@ module room {
   // ever deletes the alarm: it may be a subclass's own (as on main, an alarm firing on an
   // empty room closes nothing and does not re-arm).
   type Alarm = NoAlarm | Armed(int) | Unknown
+  // The recently processed idempotency keys (broadcast's idempotencyKey), newest last, at
+  // most MAX_KEYS. KeysUnknown: the handler did not read them (only a keyed broadcast
+  // awaits ctx.storage.get); KeysUnsaved: a key was added and the Remember effect (a
+  // storage put of the whole list) is pending; KeysStored: the list equals storage.
+  type Keys = KeysUnknown | KeysStored(List[int]) | KeysUnsaved(List[int])
   type CloseReason = PeerClose | Fault | Stale
   type ConnPhase = Greeting | Open | Closing(CloseReason)
   type Conn = { phase: ConnPhase, lastSeen: int }
   type Origin = Server | Client(int)
   type Delivery = { to: int, origin: Origin }
-  type View = { conns: int -> Conn, outbox: List[Delivery], alarm: Alarm, now: int }
-  type Room = Idle({ alarm: Alarm, now: int }) | Live(View)
+  type View = { conns: int -> Conn, outbox: List[Delivery], alarm: Alarm, keys: Keys, now: int }
+  type Room = Idle({ alarm: Alarm, keys: Keys, now: int }) | Live(View)
 
   type Event =
     | Connected(int)
     | Greeted(int)
     | GreetFailed(int)
     | Published(Set[int])
+    // broadcast(message, { idempotencyKey }): delivered unless the key is among the keys
+    | PublishedOnce({ target: Set[int], key: int })
+    | Remembered
     | ClientMsg(int)
     | Sent(int)
     | SendFailed(int)
@@ -156,17 +194,26 @@ module room {
     | AlarmDeleted // bug "deleteOnIdle" only
 
   // DeleteAlarm: bug "deleteOnIdle" only
-  type Effect = Close(int) | Greet(int) | Send(Delivery) | SetAlarm(int) | DeleteAlarm
+  type Effect = Remember(List[int]) | Close(int) | Greet(int) | Send(Delivery) | SetAlarm(int) | DeleteAlarm
 
   pure def emptyOutbox: List[Delivery] = List()
+  pure def noKeys: List[int] = List()
 
   pure def view(r: Room): View = match r {
-    | Idle(x) => { conns: Map(), outbox: emptyOutbox, alarm: x.alarm, now: x.now }
+    | Idle(x) => { conns: Map(), outbox: emptyOutbox, alarm: x.alarm, keys: x.keys, now: x.now }
     | Live(v) => v
   }
 
   pure def toRoom(v: View): Room =
-    if (v.conns.keys().size() == 0) Idle({ alarm: v.alarm, now: v.now }) else Live(v)
+    if (v.conns.keys().size() == 0) Idle({ alarm: v.alarm, keys: v.keys, now: v.now }) else Live(v)
+
+  pure def has(l: List[int], x: int): bool = l.foldl(false, (acc, y) => acc or y == x)
+
+  // append, then keep the newest MAX_KEYS
+  pure def rememberKey(l: List[int], x: int): List[int] = {
+    val l1 = l.append(x)
+    if (l1.length() > MAX_KEYS) l1.slice(l1.length() - MAX_KEYS, l1.length()) else l1
+  }
 
   pure def isStale(c: Conn, now: int): bool = now - c.lastSeen >= TIMEOUT
   pure def isOpen(c: Conn): bool = c.phase == Open
@@ -215,6 +262,20 @@ module room {
       { ...v, conns: v.conns.set(s, { ...v.conns.get(s), phase: dst }) }
     else v
 
+  pure def enqueuePublished(v: View, target: Set[int]): View = {
+    val sv = sweep(v)
+    enqueue(sv, openIds(sv).intersect(target), Server)
+  }
+
+  // a key among the keys: the same room (nothing delivered, nothing swept, nothing written);
+  // otherwise remember it (Unsaved until the Remember effect completes) and publish
+  pure def enqueueOnce(v: View, ks: List[int], target: Set[int], key: int): View =
+    if (has(ks, key) and BUG != "noDedup") v
+    else {
+      val ks1 = rememberKey(ks, key)
+      enqueuePublished({ ...v, keys: if (BUG == "noRemember") KeysStored(ks1) else KeysUnsaved(ks1) }, target)
+    }
+
   pure def transition(r: Room, e: Event): Room = {
     val v = view(r)
     toRoom(match e {
@@ -224,9 +285,19 @@ module room {
       | GreetFailed(s) =>
           if (BUG == "noCloseOnGreetFail") setPhaseIf(v, s, Greeting, Open)
           else setPhaseIf(setPhaseIf(v, s, Greeting, Closing(Fault)), s, Open, Closing(Fault))
-      | Published(target) => {
-          val sv = sweep(v)
-          enqueue(sv, openIds(sv).intersect(target), Server)
+      // bug "wipeKeys": a handler that never read the keys writes the empty list
+      | Published(target) =>
+          if (BUG == "wipeKeys" and v.keys == KeysUnknown) enqueuePublished({ ...v, keys: KeysUnsaved(noKeys) }, target)
+          else enqueuePublished(v, target)
+      // the driver always reads the keys before a keyed broadcast; Unknown is the same room
+      | PublishedOnce(p) => match v.keys {
+          | KeysUnknown => v
+          | KeysStored(ks) => enqueueOnce(v, ks, p.target, p.key)
+          | KeysUnsaved(ks) => enqueueOnce(v, ks, p.target, p.key)
+        }
+      | Remembered => match v.keys {
+          | KeysUnsaved(ks) => { ...v, keys: KeysStored(ks) }
+          | _ => v
         }
       | ClientMsg(s) => {
           val sv = sweep(v)
@@ -246,20 +317,28 @@ module room {
     })
   }
 
+  // first: the storage put is issued before any send, so the output gate holds those sends
+  // (and the RPC reply) until the key is durable
+  pure def rememberFx(k: Keys): List[Effect] = match k {
+    | KeysUnsaved(ks) => [Remember(ks)]
+    | _ => List()
+  }
+
   pure def fx(r: Room): List[Effect] = match r {
     // an empty room never touches the alarm; the bugs: delete it (the reviewed regression),
-    // or re-arm it when the alarm fires on an empty room
-    | Idle(x) =>
+    // or re-arm it when the alarm fires on an empty room. A keyed broadcast to an empty room
+    // still remembers its key.
+    | Idle(x) => rememberFx(x.keys).concat(
         if (MANAGE_ALARM and BUG == "deleteOnIdle" and x.alarm != NoAlarm) [DeleteAlarm]
         else if (MANAGE_ALARM and BUG == "rearmEmpty" and x.alarm == NoAlarm) [SetAlarm(x.now + INTERVAL)]
-        else List()
+        else List())
     | Live(v) => {
         val closes = ids(v, isClosing).fold(List(), (l, s) => l.append(Close(s)))
         val greets = ids(v, c => c.phase == Greeting).fold(List(), (l, s) => l.append(Greet(s)))
         val sends = v.outbox.foldl(List(), (l, d) => l.append(Send(d)))
         val wantsAlarm = MANAGE_ALARM and v.alarm == NoAlarm and ids(v, c => not(isClosing(c))).size() > 0
         val alarms = if (wantsAlarm) [SetAlarm(v.now + INTERVAL)] else List()
-        closes.concat(greets).concat(sends).concat(alarms)
+        rememberFx(v.keys).concat(closes).concat(greets).concat(sends).concat(alarms)
       }
   }
 
@@ -290,20 +369,29 @@ module room {
   var greetFailedSocks: Set[int]    // sockets whose onConnect threw or rejected
   var syncChangedAlarm: bool        // a handler that only knows the alarm as Unknown changed it
   var rearmedEmpty: bool            // alarm() left an alarm stored with no open socket
+  var storedKeys: List[int]         // ctx.storage idempotency keys; survives hibernation
+  // ghosts for idempotency keys
+  var recentKeys: List[int]         // the newest MAX_KEYS distinct keys accepted (reference model)
+  var everAccepted: Set[int]        // every key ever accepted
+  var redelivered: bool             // a broadcast whose key was in recentKeys attempted a send
+  var suppressed: bool              // ... was suppressed although it targeted an open socket
+  var reaccepted: bool              // an evicted key was accepted (and sent) again
+  var syncChangedKeys: bool         // a handler that knows the keys as Unknown wrote them
 
   pure def lastSeenOf(k: RtSock): int = max(k.connectedAt, k.lastPong)
 
-  pure def rebuild(sk: int -> RtSock, a: Alarm, t: int): Room =
+  pure def rebuild(sk: int -> RtSock, a: Alarm, k: Keys, t: int): Room =
     toRoom({
       conns: sk.keys().filter(s => sk.get(s).phase == RtOpen)
         .mapBy(s => { phase: Open, lastSeen: lastSeenOf(sk.get(s)) }),
       outbox: emptyOutbox,
       alarm: a,
+      keys: k,
       now: t,
     })
 
   type World = {
-    room: Room, sk: int -> RtSock, alarm: Alarm,
+    room: Room, sk: int -> RtSock, alarm: Alarm, keys: List[int],
     attempts: List[Attempt], handled: Set[int],
     targets: Set[int], failed: Set[int], got: Set[int], closedStale: Set[int],
     later: Set[RtEvent], greetFailed: Set[int],
@@ -329,6 +417,8 @@ module room {
 
   // run one effect against the runtime and feed its completion event back
   pure def runEffect(w: World, ef: Effect, failing: Set[int], rejecting: Set[int], t: int): World = match ef {
+    // ctx.storage.put, not awaited (ordered; the output gate holds the sends until durable)
+    | Remember(ks) => { ...w, keys: ks, room: transition(w.room, Remembered) }
     | Close(s) => {
         val stale = reasonOf(w.room, s) == Stale
         { ...w,
@@ -383,11 +473,14 @@ module room {
   // one handler invocation: rebuild -> transition(event) -> settle.
   // `alarmBefore` is what the handler can know about the stored alarm (Unknown in
   // sync handlers, NoAlarm inside alarm(), the stored value in async createRoom).
-  action handle(ev: Event, alarmBefore: Alarm, isAlarm: bool): bool = {
+  // `keysBefore`: KeysStored(storedKeys) for a keyed broadcast (it awaits ctx.storage.get),
+  // KeysUnknown for every other handler.
+  action handle(ev: Event, alarmBefore: Alarm, keysBefore: Keys, isAlarm: bool): bool = {
     nondet failing = SOCKETS.powerset().oneOf()
-    val r1 = transition(rebuild(sockets, alarmBefore, now), ev)
+    val r1 = transition(rebuild(sockets, alarmBefore, keysBefore, now), ev)
     val w0: World = {
-      room: r1, sk: sockets, alarm: if (isAlarm) NoAlarm else storedAlarm, attempts: attempts,
+      room: r1, sk: sockets, alarm: if (isAlarm) NoAlarm else storedAlarm, keys: storedKeys,
+      attempts: attempts,
       handled: match ev {
         | PeerClosed(s) => handled.union(Set(s))
         | Errored(s) => handled.union(Set(s))
@@ -402,9 +495,23 @@ module room {
     val w = settle(w0, failing, Set(), now)
     val openNow = sockets.keys().filter(s => sockets.get(s).phase == RtOpen)
     val openAfter = w.sk.keys().filter(s => w.sk.get(s).phase == RtOpen)
+    // idempotency ghosts, against the reference model recentKeys (not the room's own list)
+    val keyed = match ev { | PublishedOnce(_) => true | _ => false }
+    val key = match ev { | PublishedOnce(p) => p.key | _ => 0 }
+    val keyTarget = match ev { | PublishedOnce(p) => p.target | _ => Set() }
+    val dup = keyed and has(recentKeys, key)
+    val fresh = keyed and not(has(recentKeys, key))
+    val sent = w.attempts.length() > attempts.length()
     all {
       sockets' = w.sk,
       storedAlarm' = w.alarm,
+      storedKeys' = w.keys,
+      recentKeys' = if (fresh) rememberKey(recentKeys, key) else recentKeys,
+      everAccepted' = if (fresh) everAccepted.union(Set(key)) else everAccepted,
+      redelivered' = (redelivered or (dup and sent)),
+      suppressed' = (suppressed or (dup and not(sent) and keyTarget.intersect(openNow).size() > 0)),
+      reaccepted' = (reaccepted or (fresh and everAccepted.contains(key) and sent)),
+      syncChangedKeys' = (syncChangedKeys or (keysBefore == KeysUnknown and w.keys != storedKeys)),
       attempts' = w.attempts,
       handled' = w.handled,
       stepTargets' = w.targets,
@@ -422,7 +529,14 @@ module room {
     }
   }
 
+  action keepKeys: bool = all {
+    storedKeys' = storedKeys, recentKeys' = recentKeys, everAccepted' = everAccepted,
+    redelivered' = redelivered, suppressed' = suppressed, reaccepted' = reaccepted,
+    syncChangedKeys' = syncChangedKeys,
+  }
+
   action keepGhosts: bool = all {
+    keepKeys,
     attempts' = attempts, handled' = handled, stepTargets' = Set(), stepFailed' = Set(),
     stepGot' = Set(), closedStale' = closedStale, alarmWakes' = alarmWakes,
     wokeWithSockets' = wokeWithSockets, unsettled' = unsettled,
@@ -438,14 +552,17 @@ module room {
     nondet rejecting = SOCKETS.powerset().oneOf()
     val sk1 = sockets.set(s, { phase: RtOpen, connectedAt: now, lastPong: now })
     // the handler sees the freshly accepted socket
-    val r1 = transition(rebuild(sk1, storedAlarm, now), Connected(s))
-    val w = settle({ room: r1, sk: sk1, alarm: storedAlarm, attempts: attempts, handled: handled,
+    val r1 = transition(rebuild(sk1, storedAlarm, KeysUnknown, now), Connected(s))
+    val w = settle({ room: r1, sk: sk1, alarm: storedAlarm, keys: storedKeys, attempts: attempts, handled: handled,
                      targets: Set(), failed: Set(), got: Set(), closedStale: closedStale, later: Set(),
                      greetFailed: greetFailedSocks },
                    failing, rejecting, now)
     all {
       sockets.get(s).phase == RtUnused,
       sockets' = w.sk, storedAlarm' = w.alarm, attempts' = w.attempts, handled' = w.handled,
+      storedKeys' = w.keys, recentKeys' = recentKeys, everAccepted' = everAccepted,
+      redelivered' = redelivered, suppressed' = suppressed, reaccepted' = reaccepted,
+      syncChangedKeys' = (syncChangedKeys or w.keys != storedKeys),
       stepTargets' = Set(), stepFailed' = w.failed, stepGot' = Set(), closedStale' = w.closedStale,
       unsettled' = (unsettled or fx(w.room).length() > 0),
       alarmWakes' = alarmWakes,
@@ -463,13 +580,25 @@ module room {
   // RPC stub.broadcast(message, { uid / excludes }) -> the subset it targets
   action publish: bool = {
     nondet target = SOCKETS.powerset().oneOf()
-    all { handle(Published(target), Unknown, false), now' = now, pending' = pending }
+    all { handle(Published(target), Unknown, KeysUnknown, false), now' = now, pending' = pending }
+  }
+
+  // stub.broadcast(message, { idempotencyKey }): awaits ctx.storage.get (the input gate stays
+  // closed), then dispatches. A runtime retry of a call that already ran is the same action
+  // again with the same key.
+  action publishOnce: bool = {
+    nondet target = SOCKETS.powerset().oneOf()
+    nondet key = KEYS.oneOf()
+    all {
+      handle(PublishedOnce({ target: target, key: key }), Unknown, KeysStored(storedKeys), false),
+      now' = now, pending' = pending,
+    }
   }
 
   // webSocketMessage (the auto-response ping never reaches it)
   action clientFrame: bool = {
     nondet s = SOCKETS.oneOf()
-    all { sockets.get(s).phase == RtOpen, handle(ClientMsg(s), Unknown, false), now' = now, pending' = pending }
+    all { sockets.get(s).phase == RtOpen, handle(ClientMsg(s), Unknown, KeysUnknown, false), now' = now, pending' = pending }
   }
 
   // runtime delivers webSocketClose / webSocketError
@@ -481,7 +610,7 @@ module room {
         | EvClose(s) => PeerClosed(s)
         | EvError(s) => Errored(s)
         | EvGreetFailed(s) => GreetFailed(s)
-      }, Unknown, false),
+      }, Unknown, KeysUnknown, false),
       now' = now,
       pending' = pending.exclude(Set(ev)),
     }
@@ -490,7 +619,7 @@ module room {
   // alarm(): the stored alarm is consumed before the handler runs
   action fireAlarm: bool = all {
     match storedAlarm { | Armed(at) => now >= at | _ => false },
-    handle(AlarmFired, NoAlarm, true),
+    handle(AlarmFired, NoAlarm, KeysUnknown, true),
     now' = now,
     pending' = pending,
   }
@@ -560,10 +689,17 @@ module room {
     greetFailedSocks' = Set(),
     syncChangedAlarm' = false,
     rearmedEmpty' = false,
+    storedKeys' = noKeys,
+    recentKeys' = noKeys,
+    everAccepted' = Set(),
+    redelivered' = false,
+    suppressed' = false,
+    reaccepted' = false,
+    syncChangedKeys' = false,
   }
 
   action step = any {
-    connect, publish, clientFrame, deliver, fireAlarm,
+    connect, publish, publishOnce, clientFrame, deliver, fireAlarm,
     ping, peerClose, socketError, peerAck, tick, hibernate,
   }
 
@@ -597,6 +733,14 @@ module room {
   // an alarm firing on an empty room does not re-arm: an empty room wakes at most once
   val noRearmWhenEmpty: bool = not(rearmedEmpty)
 
+  // a broadcast whose idempotency key is among the newest MAX_KEYS accepted keys delivers
+  // nothing: a retried keyed broadcast is delivered once (while the key is in the window)
+  val onceDelivered: bool = not(redelivered)
+
+  // a handler that never read the keys (every handler but a keyed broadcast) never writes
+  // them: a whole-list put from it would wipe the remembered keys
+  val syncLeavesKeys: bool = not(syncChangedKeys)
+
   val staleBound: bool =
     MANAGE_ALARM implies openSockets.forall(s => now - lastSeenOf(sockets.get(s)) <= TIMEOUT + INTERVAL)
 
@@ -615,6 +759,8 @@ module room {
     greetFailureCloses,
     syncLeavesAlarm,
     noRearmWhenEmpty,
+    onceDelivered,
+    syncLeavesKeys,
     staleBound,
     staleNeverReceives,
     lazyNeverWakes,
@@ -629,6 +775,8 @@ module room {
   val witnessAlarmSendsToStale: bool = attempts.foldl(true, (ok, a) => ok and not(a.stale))
   val witnessLateGreetFailure: bool =
     pending.forall(e => match e { | EvGreetFailed(_) => false | _ => true })
+  val witnessDuplicateSuppressed: bool = not(suppressed)
+  val witnessKeyEvicted: bool = not(reaccepted)
   val witnessLazyUnbounded: bool =
     openSockets.forall(s => now - lastSeenOf(sockets.get(s)) <= TIMEOUT + INTERVAL)
 }
@@ -679,4 +827,16 @@ module bugFixedBound {
 
 module bugOneStep {
   import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "oneStepPerEffect").*
+}
+
+module bugNoDedup {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "noDedup").*
+}
+
+module bugNoRemember {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "noRemember").*
+}
+
+module bugWipeKeys {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "wipeKeys").*
 }
