@@ -242,10 +242,12 @@ describe('BroadcastMessage Durable Object', () => {
 
   describe('Durable Object IDs', () => {
     it('lists durable object IDs', async () => {
-      let ids = await listDurableObjectIds(env.BROADCAST_MESSAGE);
-      expect(ids.length).toBe(0);
+      const id = env.BROADCAST_MESSAGE.newUniqueId();
+      // @cloudflare/vitest-plugin no longer isolates storage per test, so the
+      // objects created by earlier tests are still listed: assert the delta.
+      const before = await listDurableObjectIds(env.BROADCAST_MESSAGE);
+      expect(before.some((existing) => existing.equals(id))).toBe(false);
 
-      const id = await env.BROADCAST_MESSAGE.newUniqueId();
       const stub = env.BROADCAST_MESSAGE.get(id);
       const req = new Request('http://localhost/rooms/room1?uid=user1', {
         headers: {
@@ -254,8 +256,9 @@ describe('BroadcastMessage Durable Object', () => {
       });
       await stub.fetch(req);
 
-      ids = await listDurableObjectIds(env.BROADCAST_MESSAGE);
-      expect(ids.length).toBe(1);
+      const after = await listDurableObjectIds(env.BROADCAST_MESSAGE);
+      expect(after.length).toBe(before.length + 1);
+      expect(after.some((existing) => existing.equals(id))).toBe(true);
     });
   });
 });

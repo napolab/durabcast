@@ -1,5 +1,5 @@
 /**
- * undici fetch では `new Response(null, { status: 101 })` がエラーになるので `@cloudflare/vitest-pool-workers` に乗っかることにする
+ * undici fetch では `new Response(null, { status: 101 })` がエラーになるので `@cloudflare/vitest-plugin` に乗っかることにする
  * cf: https://leaysgur.github.io/posts/2023/04/19/150218/
  **/
 
