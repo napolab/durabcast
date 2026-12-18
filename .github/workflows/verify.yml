@@ -55,7 +55,8 @@ jobs:
         with:
           name: mutation-report
           path: .mutator/report
-          if-no-files-found: ignore
+          include-hidden-files: true
+          if-no-files-found: warn
 
   # Typecheck and simulate the Quint model of the room (specs/room.qnt).
   spec-check:
