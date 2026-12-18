@@ -21,7 +21,7 @@ for m in correctRelayAlarm correctIgnoreLazy correctIgnoreOff; do check ok "$m" 
 check violation bugRelay ignoreNoClientFrames
 check violation bugSend failedSendNoStarve
 check violation bugAlarm noAlarmWhenEmpty
-for w in witnessFailWithDelivery witnessStaleClosed witnessWakeWithSockets witnessClientRelayed witnessAlarmSendsToStale; do
+for w in witnessFailWithDelivery witnessStaleClosed witnessWakeWithSockets witnessClientRelayed witnessAlarmSendsToStale witnessLateGreetFailure; do
   check violation correctRelayAlarm "$w"
 done
 check violation correctIgnoreLazy witnessStaleClosed

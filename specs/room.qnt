@@ -13,9 +13,11 @@
 //   auto-response timestamps + storage alarm + now), applies one event, then runs
 //   fx(room)[0] against the runtime, feeds its completion event back through
 //   `transition`, and repeats until fx(room) is empty ("settles").
-//   Each handler is ONE atomic action: a Durable Object processes one event at a
-//   time (input gates), and broadcast()/webSocket* never await between effects
-//   (storage effects are issued without awaiting; DO output gates order them).
+//   Each handler is ONE atomic action: the driver never awaits between rebuild and
+//   settle. The only awaited call is storage.getAlarm() BEFORE rebuild in createRoom
+//   (storage I/O holds the input gate); storage writes are issued without awaiting
+//   (output gates order them); onConnect is called but not awaited — a sync throw is
+//   GreetFailed at once, a rejected promise is delivered later as its own event.
 // * The ENVIRONMENT: clients connect, ping (auto-response, no wake), send frames,
 //   close, error; the runtime delivers webSocketClose / webSocketError later
 //   (`pending`); any send may throw (nondeterministic `failing` set); the alarm
@@ -54,6 +56,7 @@
 //   witnessClientRelayed      a client frame relayed (relay mode only)
 //   witnessAlarmSendsToStale  alarm strategy: a stale socket can still receive until
 //                             the next alarm (why staleNeverReceives is lazy-only)
+//   witnessLateGreetFailure   onConnect's promise rejects after connect settled
 //   witnessLazyUnbounded      lazy strategy: an idle room keeps a stale socket open
 //                             past TIMEOUT + INTERVAL (why staleBound is alarm-only)
 //
@@ -67,7 +70,7 @@
 //   ... --main=bugSend  --invariant=failedSendNoStarve
 //   ... --main=bugAlarm --invariant=noAlarmWhenEmpty
 //   # witnesses (must be violated):
-//   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale>
+//   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale|witnessLateGreetFailure>
 //   ... --main=correctIgnoreLazy --invariant=<witnessStaleClosed|witnessLazyUnbounded>
 //
 // Results (2026-12-18, quint 0.35.0, --max-steps=30 --max-samples=10000 --seed=1):
@@ -188,7 +191,8 @@ module room {
     toRoom(match e {
       | Connected(s) => sweep({ ...v, conns: v.conns.put(s, { phase: Greeting, lastSeen: v.now }) })
       | Greeted(s) => setPhaseIf(v, s, Greeting, Open)
-      | GreetFailed(s) => setPhaseIf(v, s, Greeting, Closing(Fault))
+      // sync throw (phase Greeting) or a later rejection of onConnect's promise (phase Open)
+      | GreetFailed(s) => setPhaseIf(setPhaseIf(v, s, Greeting, Closing(Fault)), s, Open, Closing(Fault))
       | Published(target) => {
           val sv = sweep(v)
           enqueue(sv, openIds(sv).intersect(target), Server)
@@ -227,7 +231,8 @@ module room {
 
   type RtPhase = RtUnused | RtOpen | RtPeerClosing | RtServerClosing | RtErrored | RtDone
   type RtSock = { phase: RtPhase, connectedAt: int, lastPong: int }
-  type RtEvent = EvClose(int) | EvError(int)
+  // EvGreetFailed: onConnect returned a promise that rejected after connect settled
+  type RtEvent = EvClose(int) | EvError(int) | EvGreetFailed(int)
   type Attempt = { to: int, origin: Origin, rtOpen: bool, handled: bool, stale: bool }
 
   var sockets: int -> RtSock        // ctx.getWebSockets() + attachments + auto-response ts
@@ -262,6 +267,7 @@ module room {
     room: Room, sk: int -> RtSock, alarm: Alarm,
     attempts: List[Attempt], handled: Set[int],
     targets: Set[int], failed: Set[int], got: Set[int], closedStale: Set[int],
+    later: Set[RtEvent],
   }
 
   pure def setRt(sk: int -> RtSock, s: int, p: RtPhase): int -> RtSock =
@@ -283,7 +289,7 @@ module room {
   }
 
   // run one effect against the runtime and feed its completion event back
-  pure def runEffect(w: World, ef: Effect, failing: Set[int], t: int): World = match ef {
+  pure def runEffect(w: World, ef: Effect, failing: Set[int], rejecting: Set[int], t: int): World = match ef {
     | Close(s) => {
         val stale = reasonOf(w.room, s) == Stale
         { ...w,
@@ -291,8 +297,14 @@ module room {
           closedStale: if (stale) w.closedStale.union(Set(s)) else w.closedStale,
           room: transition(w.room, CloseDone(s)) }
       }
+    // onConnect is called, not awaited: a sync throw fails now, a rejection later
     | Greet(s) =>
-        { ...w, room: transition(w.room, if (failing.contains(s)) GreetFailed(s) else Greeted(s)) }
+        if (failing.contains(s)) { ...w, room: transition(w.room, GreetFailed(s)) }
+        else {
+          ...w,
+          room: transition(w.room, Greeted(s)),
+          later: if (rejecting.contains(s)) w.later.union(Set(EvGreetFailed(s))) else w.later,
+        }
     | Send(d) => {
         val k = w.sk.get(d.to)
         val a = { to: d.to, origin: d.origin, rtOpen: k.phase == RtOpen,
@@ -310,10 +322,10 @@ module room {
     | DeleteAlarm => { ...w, alarm: NoAlarm, room: transition(w.room, AlarmDeleted) }
   }
 
-  pure def settle(w: World, failing: Set[int], t: int): World =
+  pure def settle(w: World, failing: Set[int], rejecting: Set[int], t: int): World =
     range(0, MAX_EFFECTS).foldl(w, (acc, _) => {
       val effs = fx(acc.room)
-      if (effs.length() == 0) acc else runEffect(acc, effs.head(), failing, t)
+      if (effs.length() == 0) acc else runEffect(acc, effs.head(), failing, rejecting, t)
     })
 
   pure def targetsOf(r: Room): Set[int] = view(r).outbox.foldl(Set(), (acc, d) => acc.union(Set(d.to)))
@@ -331,9 +343,9 @@ module room {
         | Errored(s) => handled.union(Set(s))
         | _ => handled
       },
-      targets: targetsOf(r1), failed: Set(), got: Set(), closedStale: closedStale,
+      targets: targetsOf(r1), failed: Set(), got: Set(), closedStale: closedStale, later: Set(),
     }
-    val w = settle(w0, failing, now)
+    val w = settle(w0, failing, Set(), now)
     val openNow = sockets.keys().filter(s => sockets.get(s).phase == RtOpen)
     all {
       sockets' = w.sk,
@@ -364,11 +376,13 @@ module room {
   action connect: bool = {
     nondet s = SOCKETS.oneOf()
     nondet failing = SOCKETS.powerset().oneOf()
+    nondet rejecting = SOCKETS.powerset().oneOf()
     val sk1 = sockets.set(s, { phase: RtOpen, connectedAt: now, lastPong: now })
     // the handler sees the freshly accepted socket
     val r1 = transition(rebuild(sk1, storedAlarm, now), Connected(s))
     val w = settle({ room: r1, sk: sk1, alarm: storedAlarm, attempts: attempts, handled: handled,
-                     targets: Set(), failed: Set(), got: Set(), closedStale: closedStale }, failing, now)
+                     targets: Set(), failed: Set(), got: Set(), closedStale: closedStale, later: Set() },
+                   failing, rejecting, now)
     all {
       sockets.get(s).phase == RtUnused,
       sockets' = w.sk, storedAlarm' = w.alarm, attempts' = w.attempts, handled' = w.handled,
@@ -379,7 +393,7 @@ module room {
       awake' = true,
       mem' = w.sk.keys().filter(x => w.sk.get(x).phase == RtOpen),
       now' = now,
-      pending' = pending,
+      pending' = pending.union(w.later),
     }
   }
 
@@ -400,7 +414,11 @@ module room {
     nondet ev = pending.oneOf()
     all {
       pending.size() > 0,
-      handle(match ev { | EvClose(s) => PeerClosed(s) | EvError(s) => Errored(s) }, Unknown, false),
+      handle(match ev {
+        | EvClose(s) => PeerClosed(s)
+        | EvError(s) => Errored(s)
+        | EvGreetFailed(s) => GreetFailed(s)
+      }, Unknown, false),
       now' = now,
       pending' = pending.exclude(Set(ev)),
     }
@@ -523,6 +541,8 @@ module room {
   val witnessWakeWithSockets: bool = not(wokeWithSockets)
   val witnessClientRelayed: bool = attempts.foldl(true, (ok, a) => ok and a.origin == Server)
   val witnessAlarmSendsToStale: bool = attempts.foldl(true, (ok, a) => ok and not(a.stale))
+  val witnessLateGreetFailure: bool =
+    pending.forall(e => match e { | EvGreetFailed(_) => false | _ => true })
   val witnessLazyUnbounded: bool =
     openSockets.forall(s => now - lastSeenOf(sockets.get(s)) <= TIMEOUT + INTERVAL)
 }
