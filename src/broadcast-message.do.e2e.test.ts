@@ -1448,14 +1448,18 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
   // retryable() is applied in a static block when the module loads (the module would not load
   // on a runtime without cloudflare:durable-objects). workerd refuses unmarked methods later in
   // the same RPC session of a marked one; separate calls on one stub are separate sessions, so
-  // an unmarked method (here isAliveSocket, which then fails on its null argument) and fetch
-  // still run after a marked broadcast.
-  it('after a retryable() broadcast, the same stub still runs unmarked methods and fetch', async () => {
+  // the unmarked fetch still runs after a marked broadcast: a plain request and an upgrade.
+  // (No call here may throw inside the object: an exception there is reported by workerd as an
+  // unhandled error, which fails `vitest run` even when every test passes.)
+  it('after a retryable() broadcast, the same stub still serves fetch', async () => {
     const stub = env.BROADCAST_MESSAGE.getByName(`mark-${crypto.randomUUID()}`);
-    const rpc = stub as unknown as Rpc & { isAliveSocket(ws: null): Promise<boolean> };
+    const rpc = stub as unknown as Rpc;
     await rpc.broadcast('x', { idempotencyKey: 'k' });
 
-    await expect(rpc.isAliveSocket(null)).rejects.toThrow(/deserializeAttachment/);
+    const res = await stub.fetch('http://localhost/unknown');
+    expect(res).toBeInstanceOf(Response);
+    expect(res.status).toBe(404);
+    await res.body?.cancel();
     const { client } = await connect(stub, 'user1');
     client.close();
   });
