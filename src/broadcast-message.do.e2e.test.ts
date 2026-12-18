@@ -954,3 +954,168 @@ describe('BroadcastMessage optional uid and onConnect (#26)', () => {
     });
   });
 });
+
+// #23: autoCloseStrategy 'lazy' never sets an alarm; stale sockets are closed on the next event.
+describe('BroadcastMessage autoCloseStrategy (#23)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const lazyStub = async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    await runInDurableObject(stub, (instance: InternalBroadcastMessage) => {
+      instance.options.autoCloseStrategy = 'lazy';
+    });
+    return stub;
+  };
+  // A socket accepted outside createRoom whose last sign of life is `TIMEOUT` ms ago: stale.
+  const acceptStale = (instance: InternalBroadcastMessage, state: DurableObjectState, uid: string) => {
+    const server = new WebSocketPair()[1];
+    state.acceptWebSocket(server);
+    server.serializeAttachment({
+      roomId: 'room1',
+      uid,
+      connectedAt: new Date(Date.now() - instance.TIMEOUT),
+    } satisfies WebSocketAttachment);
+    vi.spyOn(server, 'send');
+    vi.spyOn(server, 'close');
+    return server;
+  };
+  const connect = async (stub: DurableObjectStub, uid: string) => {
+    const res = await stub.fetch(`http://localhost/rooms/room1?uid=${uid}`, { headers: { Upgrade: 'websocket' } });
+    const client = res.webSocket;
+    if (client === null) throw new Error('no websocket');
+    client.accept();
+    return client;
+  };
+
+  it("defaults to 'alarm', also for a subclass options object without the key", async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      expect(instance.options.autoCloseStrategy).toBe('alarm');
+      instance.options.autoCloseStrategy = undefined;
+      expect(instance.AUTO_CLOSE_STRATEGY).toBe('alarm');
+
+      await instance.createRoom('room1', 'user1');
+
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+  });
+
+  it('lazy: createRoom sets no alarm', async () => {
+    const stub = await lazyStub();
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      vi.spyOn(state.storage, 'setAlarm');
+
+      await instance.createRoom('room1', 'user1');
+      await instance.createRoom('room1', 'user2');
+
+      expect(state.storage.setAlarm).not.toHaveBeenCalled();
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it('lazy: the next broadcast closes a stale socket with 1000 before delivering, and it receives nothing', async () => {
+    const stub = await lazyStub();
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'fresh');
+      const fresh = state.getWebSockets()[0];
+      vi.spyOn(fresh, 'send');
+      const stale = acceptStale(instance, state, 'stale');
+
+      instance.broadcast('hello');
+
+      expect(stale.close).toHaveBeenCalledWith(1000, 'idle timeout');
+      expect(stale.send).not.toHaveBeenCalled();
+      expect(fresh.send).toHaveBeenCalledWith('hello');
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it('lazy: a stale socket is closed even when the broadcast does not target it', async () => {
+    const stub = await lazyStub();
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const stale = acceptStale(instance, state, 'stale');
+
+      instance.broadcast('hello', { uid: ['nobody'] });
+
+      expect(stale.close).toHaveBeenCalledWith(1000, 'idle timeout');
+      expect(stale.send).not.toHaveBeenCalled();
+    });
+  });
+
+  it('lazy: the next connect closes a stale socket', async () => {
+    const stub = await lazyStub();
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const stale = acceptStale(instance, state, 'stale');
+
+      await instance.createRoom('room1', 'user1');
+
+      expect(stale.close).toHaveBeenCalledWith(1000, 'idle timeout');
+      expect(state.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN)).toHaveLength(1);
+    });
+  });
+
+  it('lazy: the next client frame closes a stale socket, which does not get the relay', async () => {
+    const stub = await lazyStub();
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'fresh');
+      const fresh = state.getWebSockets()[0];
+      vi.spyOn(fresh, 'send');
+      const stale = acceptStale(instance, state, 'stale');
+
+      await instance.webSocketMessage?.(fresh, 'hi');
+
+      expect(stale.close).toHaveBeenCalledWith(1000, 'idle timeout');
+      expect(stale.send).not.toHaveBeenCalled();
+      expect(fresh.send).toHaveBeenCalledWith('hi');
+    });
+  });
+
+  it('lazy: without an event a stale socket stays open (the trade-off)', async () => {
+    const stub = await lazyStub();
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const stale = acceptStale(instance, state, 'stale');
+
+      expect(instance.isAliveSocket(stale)).toBe(false);
+      expect(stale.close).not.toHaveBeenCalled();
+      expect(stale.readyState).toBe(WebSocket.OPEN);
+    });
+  });
+
+  it("lazy: alarm() (a subclass's own alarm) closes nothing and does not re-arm", async () => {
+    const stub = await lazyStub();
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const stale = acceptStale(instance, state, 'stale');
+      vi.spyOn(state.storage, 'setAlarm');
+
+      await instance.alarm();
+
+      expect(stale.close).not.toHaveBeenCalled();
+      expect(state.storage.setAlarm).not.toHaveBeenCalled();
+    });
+  });
+
+  it('lazy: an alarm the subclass set survives the last socket closing', async () => {
+    const stub = await lazyStub();
+    const client = await connect(stub, 'user1');
+    const at = Date.now() + 3_600_000;
+    await runInDurableObject(stub, (_instance, state) => state.storage.setAlarm(at));
+
+    client.close(1000, 'bye');
+
+    await vi.waitFor(async () => {
+      const count = await runInDurableObject(stub, (_instance, state) => state.getWebSockets().length);
+      expect(count).toBe(0);
+    });
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBe(at);
+  });
+});

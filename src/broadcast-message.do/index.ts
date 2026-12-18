@@ -24,6 +24,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   protected options: BroadcastMessageOptions = {
     clientMessages: 'relay',
     autoClose: true,
+    autoCloseStrategy: 'alarm',
     interval: DEFAULT_INTERVAL,
     timeout: DEFAULT_TIMEOUT,
     requestResponsePair: {
@@ -36,6 +37,9 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   }
   protected get AUTO_CLOSE() {
     return this.options.autoClose ?? true;
+  }
+  protected get AUTO_CLOSE_STRATEGY(): 'alarm' | 'lazy' {
+    return this.options.autoCloseStrategy ?? 'alarm';
   }
   protected get INTERVAL() {
     return this.options.interval ?? DEFAULT_INTERVAL;
@@ -174,6 +178,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
       toRoomConfig({
         clientMessages: this.CLIENT_MESSAGES,
         autoClose: this.AUTO_CLOSE,
+        autoCloseStrategy: this.AUTO_CLOSE_STRATEGY,
         interval: this.INTERVAL,
         timeout: this.TIMEOUT,
       }),

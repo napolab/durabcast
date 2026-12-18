@@ -8,6 +8,7 @@
 
   - Monitor and close idle connections automatically.
   - `interval` and `timeout` can be configured through options.
+  - Choose how idle sockets are found with `autoCloseStrategy`: a periodic alarm (`'alarm'`, default) or a check on the next event that lets the Durable Object hibernate (`'lazy'`).
   - Opt-out of auto-closing by setting `autoClose` to `false`.
 
 - **Client-Side Keep-Alive with `pingWebSocket`**
@@ -399,6 +400,35 @@ ws.onopen = () => {
 
 The library monitors connections and can automatically close idle ones based on the configured `interval` and `timeout`. This behavior can be turned off by setting `autoClose` to `false` in the options.
 
+A socket is idle (stale) when it has not sent the `requestResponsePair` ping (see [`pingWebSocket`](#client-side-keep-alive-with-pingwebsocket)) for `timeout` ms. The runtime answers the ping without waking the Durable Object and records when it did. Other client frames do not count. A stale socket is closed with code `1000` and reason `"idle timeout"`.
+
+#### Choosing `autoCloseStrategy`
+
+| | `'alarm'` (default) | `'lazy'` |
+|---|---|---|
+| How stale sockets are found | An alarm wakes the Durable Object every `interval` ms and closes them. | On the next connect, `broadcast()` or client frame, before anything is delivered. |
+| Hibernation | The alarm wakes the object every `interval` ms while any socket is open. A room of idle viewers is billed for duration instead of hibernating. | The library never sets an alarm, so an idle room stays hibernated. |
+| How long a stale socket stays open | At most `timeout + interval`. | Until the next event in the room, with no upper bound in a quiet room. |
+| Can a stale socket receive a message? | Yes, until the next alarm closes it. | No: it is closed before the delivery. |
+| `interval` | Used | Ignored |
+| Your own `alarm()` | Shares the single alarm with the library. | Left alone: the library neither sets nor deletes the alarm. |
+
+Pick `'lazy'` when the cost of keeping a room awake matters more than closing idle sockets promptly. This is the case, for example, for rooms with many long-lived viewers who rarely receive messages. With `'alarm'`, a longer `interval` reduces the wake-ups but keeps stale sockets open for longer.
+
+```ts
+class LazyBroadcastMessage extends BroadcastMessage {
+  protected options: BroadcastMessageOptions = {
+    autoClose: true,
+    autoCloseStrategy: "lazy", // no alarm: stale sockets are closed on the next event
+    timeout: 60000,
+  };
+}
+```
+
+Under `'lazy'`, a `webSocketMessage` override that does not call `super.webSocketMessage()` or `this.broadcast()` does not trigger the check on client frames.
+
+When you switch an existing namespace from `'alarm'` to `'lazy'`, an alarm that is already scheduled still fires once. Under `'lazy'` it closes nothing and does not re-arm.
+
 #### Example
 
 ```ts
@@ -554,9 +584,10 @@ The `options` field allows you to configure the behavior of your WebSocket conne
 
 #### Fields
 
-- **`interval`**: The interval (in milliseconds) at which to check for idle connections.
+- **`interval`**: The interval (in milliseconds) at which to check for idle connections. Used only with `autoCloseStrategy: 'alarm'`.
 - **`timeout`**: The timeout (in milliseconds) after which idle connections are closed.
 - **`autoClose`**: A boolean indicating whether to automatically close idle connections. Set to `false` to opt out of this behavior.
+- **`autoCloseStrategy`**: `'alarm'` (default) or `'lazy'`. Sets how `autoClose` finds idle connections. See [Choosing `autoCloseStrategy`](#choosing-autoclosestrategy).
 - **`requestResponsePair`**: An object containing `request` and `response` strings used for ping-pong style connection checks.
 
 ### Protected Methods and Fields
@@ -564,6 +595,7 @@ The `options` field allows you to configure the behavior of your WebSocket conne
 These protected methods and fields are available within any class that extends `BroadcastMessage`:
 
 - **`AUTO_CLOSE`**: Returns the value of `options.autoClose`, defaulting to `true` if not set.
+- **`AUTO_CLOSE_STRATEGY`**: Returns the value of `options.autoCloseStrategy`, defaulting to `'alarm'` if not set.
 - **`INTERVAL`**: Returns the value of `options.interval`, defaulting to `30000` (30 seconds) if not set.
 - **`TIMEOUT`**: Returns the value of `options.timeout`, defaulting to `60000` (60 seconds) if not set.
 - **`onConnect(ws, attachment)`**: Called once for every socket `createRoom` accepts. The default does nothing. See [Connecting Without a `uid` and Greeting a Socket](#connecting-without-a-uid-and-greeting-a-socket-onconnect).

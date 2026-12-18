@@ -10,8 +10,25 @@ export type BroadcastMessageOptions = DeepPartial<{
    * An overridden `webSocketMessage` is not affected.
    */
   clientMessages: 'relay' | 'ignore';
+  /**
+   * Close sockets that have not sent the `requestResponsePair` ping within `timeout` ms.
+   * Default `true`.
+   */
   autoClose: boolean;
+  /**
+   * How `autoClose` finds stale sockets (#23).
+   * - `'alarm'` (default): an alarm wakes the object every `interval` ms and closes them. A
+   *   stale socket is closed within `timeout + interval`, but the alarm keeps waking a room
+   *   whose sockets are all idle, so it is billed for duration instead of hibernating.
+   * - `'lazy'`: no alarm. Stale sockets are closed on the next connect, `broadcast()` or client
+   *   frame, before anything is delivered, so a stale socket never receives a message. A room
+   *   where nothing happens keeps its stale sockets open (and hibernated) until then.
+   *   `interval` is not used.
+   */
+  autoCloseStrategy: 'alarm' | 'lazy';
+  /** ms between alarms with `autoCloseStrategy: 'alarm'`. Default 30 000. */
   interval: number;
+  /** ms without a ping after which a socket is stale. Default 60 000. */
   timeout: number;
   requestResponsePair: {
     request: string;

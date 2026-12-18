@@ -12,9 +12,12 @@ export const DEFAULT_TIMEOUT = 60 * 1000;
 
 export type RoomConfig = {
   readonly clientMessages: 'relay' | 'ignore'; // #22
+  // #23: 'alarm' wakes the object every `interval` to close stale sockets; 'lazy' never sets
+  // an alarm and closes them on the next connected / published / clientMessage instead
   readonly autoClose:
     | { readonly kind: 'off' }
-    | { readonly kind: 'alarm'; readonly interval: number; readonly timeout: number };
+    | { readonly kind: 'alarm'; readonly interval: number; readonly timeout: number }
+    | { readonly kind: 'lazy'; readonly timeout: number };
 };
 
 export type CloseCause =
@@ -98,18 +101,21 @@ export type RoomMachine<S> = {
   readonly fx: (room: Room<S>) => readonly RoomEffect<S>[];
 };
 
+const autoCloseOf = (
+  options: Pick<BroadcastMessageOptions, 'autoClose' | 'autoCloseStrategy' | 'interval' | 'timeout'>,
+): RoomConfig['autoClose'] => {
+  if (options.autoClose === false) return { kind: 'off' };
+  const timeout = options.timeout ?? DEFAULT_TIMEOUT;
+  return options.autoCloseStrategy === 'lazy'
+    ? { kind: 'lazy', timeout }
+    : { kind: 'alarm', interval: options.interval ?? DEFAULT_INTERVAL, timeout };
+};
+
 export const toRoomConfig = (
-  options: Pick<BroadcastMessageOptions, 'clientMessages' | 'autoClose' | 'interval' | 'timeout'>,
+  options: Pick<BroadcastMessageOptions, 'clientMessages' | 'autoClose' | 'autoCloseStrategy' | 'interval' | 'timeout'>,
 ): RoomConfig => ({
   clientMessages: options.clientMessages ?? 'relay',
-  autoClose:
-    options.autoClose === false
-      ? { kind: 'off' }
-      : {
-          kind: 'alarm',
-          interval: options.interval ?? DEFAULT_INTERVAL,
-          timeout: options.timeout ?? DEFAULT_TIMEOUT,
-        },
+  autoClose: autoCloseOf(options),
 });
 
 export const alarmOf = (stored: number | null): Alarm =>
@@ -216,6 +222,25 @@ const removeFirstDelivery = <S>(outbox: readonly Delivery<S>[], socket: S): read
 export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
   const { autoClose, clientMessages } = config;
 
+  // #23, lazy strategy only: stale open conns become closing(stale) and lose their pending
+  // deliveries, before the event enqueues anything. A greeting conn is not swept (it is greeted
+  // within the same dispatch), a closing one keeps its cause. Nothing stale: the same room.
+  const sweep = (room: Live<S>): Live<S> => {
+    if (autoClose.kind !== 'lazy') return room;
+    const swept = room.conns
+      .filter((conn) => isOpen(conn) && isStale(conn, room.now, autoClose.timeout))
+      .map((conn) => conn.socket);
+    if (swept.length === 0) return room;
+    const close = (conn: Conn<S>): Conn<S> =>
+      swept.includes(conn.socket) ? { ...conn, phase: { kind: 'closing', cause: { kind: 'stale' } } } : conn;
+    const [first, ...rest] = room.conns;
+    return {
+      ...room,
+      conns: [close(first), ...rest.map(close)],
+      outbox: room.outbox.filter((delivery) => !swept.includes(delivery.socket)),
+    };
+  };
+
   const fromIdle = (room: Extract<Room<S>, { kind: 'idle' }>, event: RoomEvent<S>): Room<S> => {
     switch (event.kind) {
       case 'connected':
@@ -258,8 +283,12 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
           phase: { kind: 'greeting' },
         };
         const known = room.conns.some((c) => c.socket === event.socket);
-        const conns = known ? room.conns.map((c) => (c.socket === event.socket ? conn : c)) : [...room.conns, conn];
-        return roomOf(room, conns, room.outbox);
+        const [first, ...rest] = room.conns;
+        const replace = (c: Conn<S>): Conn<S> => (c.socket === event.socket ? conn : c);
+        return sweep({
+          ...room,
+          conns: known ? [replace(first), ...rest.map(replace)] : [first, ...rest, conn],
+        });
       }
       case 'greeted':
         return room.conns.some((conn) => conn.socket === event.socket && conn.phase.kind === 'greeting')
@@ -279,14 +308,17 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
           : room;
       case 'published': {
         const { uid, excludes } = event.target;
-        const targets = room.conns.filter(
+        const swept = sweep(room);
+        const targets = swept.conns.filter(
           (conn) => isOpen(conn) && (uid.length === 0 || uid.includes(conn.uid)) && !excludes.includes(conn.socket),
         );
-        return enqueue(room, targets, event.data);
+        return enqueue(swept, targets, event.data);
       }
       // #22: relay to every open conn, the sender included (as before); ignore drops the frame
-      case 'clientMessage':
-        return clientMessages === 'relay' ? enqueue(room, room.conns.filter(isOpen), event.data) : room;
+      case 'clientMessage': {
+        const swept = sweep(room);
+        return clientMessages === 'relay' ? enqueue(swept, swept.conns.filter(isOpen), event.data) : swept;
+      }
       case 'sent':
         return { ...room, outbox: removeFirstDelivery(room.outbox, event.socket) };
       // a failed send closes that socket (1011); the deliveries to the others stay (#24)
@@ -304,8 +336,9 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         return upsertClosing(room, room.conns, room.outbox, event.socket, { kind: 'fault' });
       case 'closeDone':
         return drop(room, event.socket);
+      // only the alarm strategy sweeps here; with 'lazy' or 'off' an alarm is the subclass's own
       case 'alarmFired': {
-        if (autoClose.kind === 'off') return room;
+        if (autoClose.kind !== 'alarm') return room;
         const stale = room.conns.filter((conn) => isOpen(conn) && isStale(conn, room.now, autoClose.timeout));
         return markClosing(
           room,

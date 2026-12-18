@@ -26,6 +26,9 @@ const alarmConfig: RoomConfig = { clientMessages: 'relay', autoClose: { kind: 'a
 const offConfig: RoomConfig = { clientMessages: 'relay', autoClose: { kind: 'off' } };
 const ignoreConfig: RoomConfig = { clientMessages: 'ignore', autoClose: { kind: 'alarm', interval: 30, timeout: 60 } };
 const ignoreOffConfig: RoomConfig = { clientMessages: 'ignore', autoClose: { kind: 'off' } };
+// #23: no alarm; stale sockets are closed on the next connected / published / clientMessage
+const lazyConfig: RoomConfig = { clientMessages: 'relay', autoClose: { kind: 'lazy', timeout: 60 } };
+const lazyIgnoreConfig: RoomConfig = { clientMessages: 'ignore', autoClose: { kind: 'lazy', timeout: 60 } };
 
 const NONE: Alarm = { kind: 'none' };
 const UNKNOWN: Alarm = { kind: 'unknown' };
@@ -138,6 +141,27 @@ describe('toRoomConfig', () => {
     {
       options: { clientMessages: 'ignore', autoClose: false },
       expected: { clientMessages: 'ignore', autoClose: { kind: 'off' } },
+    },
+    // #23: autoCloseStrategy picks the alarm or the lazy sweep; lazy has no interval
+    {
+      options: { autoCloseStrategy: 'alarm' },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'alarm', interval: 30_000, timeout: 60_000 } },
+    },
+    {
+      options: { autoCloseStrategy: 'lazy' },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'lazy', timeout: 60_000 } },
+    },
+    {
+      options: { autoCloseStrategy: 'lazy', autoClose: true, interval: 5, timeout: 7 },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'lazy', timeout: 7 } },
+    },
+    {
+      options: { autoCloseStrategy: 'lazy', autoClose: false, timeout: 7 },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'off' } },
+    },
+    {
+      options: { autoCloseStrategy: 'lazy', clientMessages: 'ignore' },
+      expected: { clientMessages: 'ignore', autoClose: { kind: 'lazy', timeout: 60_000 } },
     },
   ] as const)('$options', ({ options, expected }) => {
     expect(toRoomConfig(options)).toEqual(expected);
@@ -559,6 +583,151 @@ const rows: Row[] = [
     event: { kind: 'alarmDeleted' },
     expected: live([open('a')], [], NONE),
   },
+
+  // ---- lazy strategy (#23): at now = 100 with timeout 60, lastSeenAt 40 is stale and 41 is not.
+  // A stale open conn is closed (1000 "idle timeout") before anything is enqueued.
+  {
+    name: 'lazy + published → stale open conns closing first, they get nothing, the others do',
+    config: lazyConfig,
+    from: live([open('a', 40), open('b', 41), open('c', 0)], [], NONE, 100),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([stale('a', 40), open('b', 41), stale('c', 0)], [to('b', 'x')], NONE, 100),
+  },
+  {
+    name: 'lazy + published → the pending deliveries of a swept conn are dropped',
+    config: lazyConfig,
+    from: live([open('a', 40), open('b', 41)], [to('a', '0'), to('b', '0')], UNKNOWN, 100),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([stale('a', 40), open('b', 41)], [to('b', '0'), to('b', 'x')], UNKNOWN, 100),
+  },
+  {
+    name: 'lazy + published → a stale conn outside the target (excludes, uid) is swept too',
+    config: lazyConfig,
+    from: live([open('a', 0), open('b', 0), open('c', 41)], [], NONE, 100),
+    event: { kind: 'published', data: 'x', target: { uid: ['ub', 'uc'], excludes: ['b'] } },
+    expected: live([stale('a', 0), stale('b', 0), open('c', 41)], [to('c', 'x')], NONE, 100),
+  },
+  {
+    name: 'lazy + published → greeting and closing conns are not swept, a closing conn keeps its cause',
+    config: lazyConfig,
+    from: live([greeting('a', 0), closing('b', peer(4001, 'bye'), 0), closing('c', FAULT, 0), open('d', 41)]),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live(
+      [greeting('a', 0), closing('b', peer(4001, 'bye'), 0), closing('c', FAULT, 0), open('d', 41)],
+      [to('d', 'x')],
+    ),
+  },
+  {
+    name: 'lazy + published, nothing stale → delivered as with the alarm',
+    config: lazyConfig,
+    from: live([open('a', 41)], [], NONE, 100),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([open('a', 41)], [to('a', 'x')], NONE, 100),
+  },
+  {
+    name: 'lazy + clientMessage (relay) → stale conns closing, the sender included if stale',
+    config: lazyConfig,
+    from: live([open('a', 40), open('b', 41)], [], NONE, 100),
+    event: { kind: 'clientMessage', socket: 'a', data: 'hi' },
+    expected: live([stale('a', 40), open('b', 41)], [to('b', 'hi')], NONE, 100),
+  },
+  {
+    name: 'lazy + clientMessage (ignore) → stale conns closing, nothing enqueued',
+    config: lazyIgnoreConfig,
+    from: live([open('a', 40), open('b', 41)], [to('a', '0'), to('b', '0')], NONE, 100),
+    event: { kind: 'clientMessage', socket: 'b', data: 'hi' },
+    expected: live([stale('a', 40), open('b', 41)], [to('b', '0')], NONE, 100),
+  },
+  {
+    name: 'lazy + clientMessage (ignore), nothing stale → same',
+    config: lazyIgnoreConfig,
+    from: live([open('a', 41)], [to('a', '0')], NONE, 100),
+    event: { kind: 'clientMessage', socket: 'a', data: 'hi' },
+    expected: 'same',
+  },
+  {
+    name: 'lazy + connected (new socket) → appended as greeting, then stale conns closing',
+    config: lazyConfig,
+    from: live([open('a', 40), open('b', 41)], [to('a', '0')], NONE, 100),
+    event: { kind: 'connected', socket: 'c', uid: 'uc' },
+    expected: live([stale('a', 40), open('b', 41), greeting('c', 100, 'uc')], [], NONE, 100),
+  },
+  {
+    name: 'lazy + connected (already rebuilt, stale) → replaced as greeting, not swept',
+    config: lazyConfig,
+    from: live([open('a', 0, 'old'), open('b', 0)], [], NONE, 100),
+    event: { kind: 'connected', socket: 'a', uid: 'new' },
+    expected: live([greeting('a', 100, 'new'), stale('b', 0)], [], NONE, 100),
+  },
+  {
+    name: 'lazy + connected on idle → one greeting conn',
+    config: lazyConfig,
+    from: idle(NONE, 100),
+    event: { kind: 'connected', socket: 'a', uid: 'ua' },
+    expected: live([greeting('a', 100, 'ua')], [], NONE, 100),
+  },
+  {
+    name: 'lazy + alarmFired → same: the lazy strategy never sweeps on the alarm',
+    config: lazyConfig,
+    from: live([open('a', 0)], [], NONE, 100),
+    event: { kind: 'alarmFired' },
+    expected: 'same',
+  },
+  {
+    name: 'lazy + alarmFired on idle → same',
+    config: lazyConfig,
+    from: idle(armed(1)),
+    event: { kind: 'alarmFired' },
+    expected: 'same',
+  },
+  {
+    name: 'lazy + sent → no sweep: only connected / published / clientMessage sweep',
+    config: lazyConfig,
+    from: live([open('a', 0), open('b', 41)], [to('b', '1')], NONE, 100),
+    event: { kind: 'sent', socket: 'b' },
+    expected: live([open('a', 0), open('b', 41)], [], NONE, 100),
+  },
+  // negative controls: with the alarm or with autoClose off, these events do not sweep
+  {
+    name: 'alarm + published → a stale open conn still receives until the alarm fires',
+    from: live([open('a', 0)], [], NONE, 100),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([open('a', 0)], [to('a', 'x')], NONE, 100),
+  },
+  {
+    name: 'alarm + clientMessage (ignore) with a stale conn → same',
+    config: ignoreConfig,
+    from: live([open('a', 0)], [], NONE, 100),
+    event: { kind: 'clientMessage', socket: 'a', data: 'hi' },
+    expected: 'same',
+  },
+  {
+    name: 'alarm + connected with a stale conn → not swept',
+    from: live([open('a', 0)], [], NONE, 100),
+    event: { kind: 'connected', socket: 'b', uid: 'ub' },
+    expected: live([open('a', 0), greeting('b', 100, 'ub')], [], NONE, 100),
+  },
+  {
+    name: 'off + published → a stale open conn still receives',
+    config: offConfig,
+    from: live([open('a', 0)], [], NONE, 100),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([open('a', 0)], [to('a', 'x')], NONE, 100),
+  },
+  {
+    name: 'off + clientMessage (ignore) with a stale conn → same',
+    config: ignoreOffConfig,
+    from: live([open('a', 0)], [], NONE, 100),
+    event: { kind: 'clientMessage', socket: 'a', data: 'hi' },
+    expected: 'same',
+  },
+  {
+    name: 'off + connected with a stale conn → not swept',
+    config: offConfig,
+    from: live([open('a', 0)], [], NONE, 100),
+    event: { kind: 'connected', socket: 'b', uid: 'ub' },
+    expected: live([open('a', 0), greeting('b', 100, 'ub')], [], NONE, 100),
+  },
 ];
 
 describe('transition', () => {
@@ -652,6 +821,19 @@ describe('fx', () => {
     { name: 'live, armed → no setAlarm', room: live([open('a')], [], armed(5)), expected: [] },
     { name: 'live, unknown → no setAlarm', room: live([open('a')], [], UNKNOWN), expected: [] },
     { name: 'live, autoClose off → no setAlarm', config: offConfig, room: live([open('a')], [], NONE), expected: [] },
+    // #23: the lazy strategy never touches the alarm (a subclass's own alarm survives)
+    { name: 'idle, armed, lazy → nothing', config: lazyConfig, room: idle(armed(1)), expected: [] },
+    { name: 'idle, unknown, lazy → nothing', config: lazyConfig, room: idle(UNKNOWN), expected: [] },
+    { name: 'live, none, lazy → no setAlarm', config: lazyConfig, room: live([open('a')], [], NONE), expected: [] },
+    {
+      name: 'live, lazy: a swept conn is closed with 1000 "idle timeout", then the sends',
+      config: lazyConfig,
+      room: live([stale('a'), open('b')], [to('b', 'x')], NONE, 100),
+      expected: [
+        { kind: 'close', socket: 'a', code: 1000, reason: 'idle timeout' },
+        { kind: 'send', socket: 'b', data: 'x' },
+      ],
+    },
   ])('$name', ({ config = alarmConfig, room, expected }) => {
     expect(createRoomMachine<S>(config).fx(room)).toEqual(expected);
   });
@@ -778,6 +960,42 @@ describe('settle scales with the room', () => {
     });
     expect(ran.map((effect) => effect.kind)).toEqual(expected);
     expect(room).toEqual(settled);
+  });
+
+  // #23: one broadcast closes the stale socket, delivers to the others and arms nothing
+  it('lazy: a broadcast closes a stale socket, then delivers to the fresh one, without an alarm', () => {
+    const machine = createRoomMachine<S>(lazyConfig);
+    const ran: RoomEffect<S>[] = [];
+    const start = machine.transition(live([open('a', 0), open('b', 41)], [], NONE, 100), {
+      kind: 'published',
+      data: 'x',
+      target: everyone,
+    });
+    const settled = settle(start, machine, (effect) => {
+      ran.push(effect);
+      return complete(effect);
+    });
+    expect(ran).toEqual([
+      { kind: 'close', socket: 'a', code: 1000, reason: 'idle timeout' },
+      { kind: 'send', socket: 'b', data: 'x' },
+    ]);
+    expect(settled).toEqual(live([open('b', 41)], [], NONE, 100));
+  });
+
+  it('lazy: a room emptied by the sweep keeps its alarm', () => {
+    const machine = createRoomMachine<S>(lazyConfig);
+    const start = machine.transition(live([open('a', 0)], [], armed(7), 100), {
+      kind: 'published',
+      data: 'x',
+      target: everyone,
+    });
+    const ran: RoomEffect<S>['kind'][] = [];
+    const settled = settle(start, machine, (effect) => {
+      ran.push(effect.kind);
+      return complete(effect);
+    });
+    expect(ran).toEqual(['close']);
+    expect(settled).toEqual(idle(armed(7), 100));
   });
 
   it('a throwing onConnect closes that socket with 1011', () => {

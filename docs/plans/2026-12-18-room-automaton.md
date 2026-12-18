@@ -389,6 +389,27 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
 - The 10 001-socket `settle` unit test gets a 60 s timeout: it exceeded vitest's 5 s default under
   mutator's instrumentation (O(n²), §5.1).
 
+## 5.4 T8 as implemented (#23)
+
+- `RoomConfig.autoClose` gains `{ kind: 'lazy'; timeout }` (no `interval`). `toRoomConfig` maps
+  `autoClose: false` to `off` before it looks at `autoCloseStrategy`; any other strategy value is `alarm`.
+- The sweep is a `Live → Live` helper in the machine: it returns the same room unless the strategy is
+  lazy and some `open` conn is stale. `greeting` and `closing` conns are never swept. Swept conns
+  lose their pending deliveries.
+- `connected` inserts or replaces the conn as `greeting`, then sweeps (as the spec does). `published`
+  and `clientMessage` sweep, then enqueue from the swept room; `clientMessage` in ignore mode
+  returns the swept room. `idle + connected` does not sweep, because a lone greeting conn cannot be
+  swept.
+- `alarmFired` sweeps only when `autoClose.kind === 'alarm'` (it was `!== 'off'`, which would have
+  let lazy sweep on a subclass's alarm). `fx(idle)` was already alarm-only, so under lazy the
+  library never sets or deletes the alarm (tests: a subclass alarm survives the last close).
+- Driver: an `AUTO_CLOSE_STRATEGY` getter (`?? 'alarm'`) like the others. `createRoom` still reads
+  the alarm under lazy; the value is unused there.
+- `specs/room.qnt` already modelled lazy (`LAZY_SWEEP`, `sweep`, `correctIgnoreLazy`), so it is
+  unchanged. `pnpm spec:check` gives the same 14 verdicts.
+- Mutator on the diff against `origin/main`: score 1.0 (435 killed, 1 timeout, 6 ignored, 0 gaps). The `alarm` and `off`
+  negative-control rows keep `kind === 'lazy'` → `true` from surviving.
+
 ## 6. Open decisions for the user
 
 1. **`sessions`.** A deprecated getter (TS2610 for subclasses that redeclare it) or plain

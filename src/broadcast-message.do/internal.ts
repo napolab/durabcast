@@ -4,6 +4,7 @@ export interface InternalBroadcastMessage extends DurableObject {
   // constants
   readonly CLIENT_MESSAGES: 'relay' | 'ignore';
   readonly AUTO_CLOSE: boolean;
+  readonly AUTO_CLOSE_STRATEGY: 'alarm' | 'lazy';
   readonly INTERVAL: number;
   readonly TIMEOUT: number;
   readonly REQUEST_RESPONSE_PAIR: WebSocketRequestResponsePair;
