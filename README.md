@@ -446,6 +446,27 @@ class CustomBroadcastMessage extends BroadcastMessage {
 }
 ```
 
+### Socket Failures and the Close Handshake
+
+One failing socket never stops the room:
+
+- **A `send` that throws** (for example, a socket the runtime has already errored) closes that socket with code `1011` (`"internal error"`), and `broadcast()` still delivers to every other socket. `broadcast()` itself does not throw.
+- **`webSocketError`** logs the error and closes the socket with code `1011`.
+- **`webSocketClose`** replies to the peer's close frame with the same code and reason, which completes the close handshake. A code that `ws.close()` cannot send (`1004`, `1005` "no status", `1006` "abnormal", `1015`, or anything outside `1000`–`4999`) is replied as `1000`.
+
+Workers with a `compatibility_date` of `2026-04-07` or later (the `web_socket_auto_reply_to_close` flag) already reply to a close frame in the runtime. The library's reply is then a harmless no-op (and any error `close()` throws is caught). On earlier compatibility dates, such as the `2024-07-18` in the example above, the reply is what completes the handshake.
+
+If you override `webSocketClose` or `webSocketError`, call `super` so that the room is cleaned up:
+
+```ts
+class CustomBroadcastMessage extends BroadcastMessage {
+  webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): void {
+    console.log("closed", code, reason);
+    super.webSocketClose(ws, code, reason, wasClean);
+  }
+}
+```
+
 ### Connection Alive Check
 
 The `isAliveSocket` method checks if a connection is still alive.

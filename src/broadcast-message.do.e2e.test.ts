@@ -2,6 +2,7 @@ import { env, listDurableObjectIds, runInDurableObject } from 'cloudflare:test';
 import { vi } from 'vitest';
 import { BroadcastMessage, type BroadcastMessageOptions } from './broadcast-message.do';
 import type { InternalBroadcastMessage } from './broadcast-message.do/internal';
+import { closeFrame } from './broadcast-message.do/room-machine';
 
 describe('BroadcastMessage Durable Object', () => {
   beforeEach(() => {
@@ -571,5 +572,143 @@ describe('BroadcastMessage room state is rebuilt per event (#25)', () => {
       expect(instance.sessions.size).toBe(1);
       expect(instance.sessions.has(pair[1])).toBe(false);
     });
+  });
+});
+
+// #24: a failing socket never stops the room; close / error are answered with a close frame.
+describe('BroadcastMessage socket failures (#24)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const connect = async (stub: DurableObjectStub, uid: string) => {
+    const res = await stub.fetch(`http://localhost/rooms/room1?uid=${uid}`, { headers: { Upgrade: 'websocket' } });
+    const client = res.webSocket;
+    if (client === null) throw new Error('no websocket');
+    client.accept();
+    return client;
+  };
+  const closeEventOf = (client: WebSocket) =>
+    new Promise<{ code: number; reason: string }>((resolve) => {
+      client.addEventListener('close', (event) => resolve({ code: event.code, reason: event.reason }));
+    });
+
+  it('a send that throws closes that socket with 1011 and the others still receive', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      await instance.createRoom('room1', 'user2');
+      const byUid = (uid: string) => state.getWebSockets().find((ws) => ws.deserializeAttachment().uid === uid)!;
+      const broken = byUid('user1');
+      const healthy = byUid('user2');
+      vi.spyOn(broken, 'send').mockImplementation(() => {
+        throw new Error('send failed');
+      });
+      vi.spyOn(broken, 'close');
+      vi.spyOn(healthy, 'send');
+      vi.spyOn(healthy, 'close');
+
+      expect(() => instance.broadcast('hello')).not.toThrow();
+
+      expect(broken.close).toHaveBeenCalledWith(1011, 'internal error');
+      expect(healthy.send).toHaveBeenCalledWith('hello');
+      expect(healthy.close).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a throwing send on the only socket closes it and empties the room without throwing', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send').mockImplementation(() => {
+        throw new Error('send failed');
+      });
+      vi.spyOn(server, 'close');
+      vi.spyOn(state.storage, 'deleteAlarm');
+
+      expect(() => instance.broadcast('a')).not.toThrow();
+      expect(() => instance.broadcast('b')).not.toThrow();
+
+      expect(server.close).toHaveBeenCalledTimes(1);
+      expect(server.close).toHaveBeenCalledWith(1011, 'internal error');
+      expect(state.storage.deleteAlarm).toHaveBeenCalled();
+    });
+  });
+
+  it('webSocketError closes the socket with 1011', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'close');
+
+      instance.webSocketError(server, new Error('boom'));
+
+      expect(server.close).toHaveBeenCalledWith(1011, 'internal error');
+      expect(server.readyState).toBe(WebSocket.CLOSING);
+    });
+  });
+
+  it('replies to a peer close with its code and reason', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    const client = await connect(stub, 'user1');
+    const closed = closeEventOf(client);
+
+    client.close(4001, 'bye');
+
+    expect(await closed).toEqual({ code: 4001, reason: 'bye' });
+  });
+
+  it('replies 1000 to a peer close without a status code (1005)', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    const client = await connect(stub, 'user1');
+    const closed = closeEventOf(client);
+
+    client.close();
+
+    expect((await closed).code).toBe(1000);
+  });
+
+  it('webSocketClose replies with ws.close and swallows a throwing close', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'close').mockImplementation(() => {
+        throw new Error('already closed');
+      });
+
+      expect(() => instance.webSocketClose(server, 1006, '', false)).not.toThrow();
+      expect(server.close).toHaveBeenCalledWith(1000, '');
+    });
+  });
+
+  // Pins which codes ws.close() accepts in workerd: closeFrame must map every peer code onto one.
+  describe('close codes accepted by workerd', () => {
+    const closeWith = (code: number) => {
+      const pair = new WebSocketPair();
+      pair[1].accept();
+      return () => pair[1].close(code, 'reason');
+    };
+
+    it.each([1000, 1001, 1003, 1007, 1011, 1014, 1016, 3000, 4999])('accepts %i', (code) => {
+      expect(closeWith(code)).not.toThrow();
+    });
+
+    it.each([0, 999, 1004, 1005, 1006, 1015, 5000])('rejects %i', (code) => {
+      expect(closeWith(code)).toThrow('Invalid WebSocket close code');
+    });
+
+    it.each([0, 999, 1000, 1004, 1005, 1006, 1011, 1015, 4999, 5000, 65535])(
+      'closeFrame maps peer code %i onto an accepted code',
+      (code) => {
+        expect(closeWith(closeFrame({ kind: 'peer', code, reason: '' }).code)).not.toThrow();
+      },
+    );
   });
 });

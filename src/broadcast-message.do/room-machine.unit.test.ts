@@ -1,5 +1,6 @@
 import {
   type Alarm,
+  type CloseCause,
   type Conn,
   type Delivery,
   type Room,
@@ -40,6 +41,14 @@ const stale = (socket: S, lastSeenAt = 0, uid = `u${socket}`): Conn<S> => ({
   lastSeenAt,
   phase: { kind: 'closing', cause: { kind: 'stale' } },
 });
+const closing = (socket: S, cause: CloseCause, lastSeenAt = 90, uid = `u${socket}`): Conn<S> => ({
+  socket,
+  uid,
+  lastSeenAt,
+  phase: { kind: 'closing', cause },
+});
+const FAULT: CloseCause = { kind: 'fault' };
+const peer = (code: number, reason: string): CloseCause => ({ kind: 'peer', code, reason });
 const to = (socket: S, data: string): Delivery<S> => ({ socket, data });
 
 const idle = (alarm: Alarm = NONE, now = 100): Room<S> => ({ kind: 'idle', now, alarm });
@@ -73,6 +82,10 @@ const complete = (effect: RoomEffect<S>): RoomEvent<S> => {
     }
   }
 };
+
+// Same, except that every send throws (#24).
+const failSends = (effect: RoomEffect<S>): RoomEvent<S> =>
+  effect.kind === 'send' ? { kind: 'sendFailed', socket: effect.socket } : complete(effect);
 
 const everyone = { uid: [], excludes: [] } as const;
 
@@ -125,6 +138,33 @@ describe('closeFrame', () => {
   it('stale closes with 1000 "idle timeout"', () => {
     expect(closeFrame({ kind: 'stale' })).toEqual({ code: 1000, reason: 'idle timeout' });
   });
+
+  it('fault closes with 1011 "internal error"', () => {
+    expect(closeFrame({ kind: 'fault' })).toEqual({ code: 1011, reason: 'internal error' });
+  });
+
+  // peer: echo the code and reason, but a code that ws.close() rejects in workerd (pinned in
+  // the e2e test) becomes 1000: outside 1000-4999, and 1004 / 1005 / 1006 / 1015.
+  it.each([
+    { code: 0, expected: 1000 },
+    { code: 999, expected: 1000 },
+    { code: 1000, expected: 1000 },
+    { code: 1001, expected: 1001 },
+    { code: 1003, expected: 1003 },
+    { code: 1004, expected: 1000 },
+    { code: 1005, expected: 1000 },
+    { code: 1006, expected: 1000 },
+    { code: 1007, expected: 1007 },
+    { code: 1011, expected: 1011 },
+    { code: 1014, expected: 1014 },
+    { code: 1015, expected: 1000 },
+    { code: 1016, expected: 1016 },
+    { code: 3000, expected: 3000 },
+    { code: 4999, expected: 4999 },
+    { code: 5000, expected: 1000 },
+  ])('peer $code → $expected', ({ code, expected }) => {
+    expect(closeFrame(peer(code, 'bye'))).toEqual({ code: expected, reason: 'bye' });
+  });
 });
 
 describe('rebuild', () => {
@@ -176,11 +216,20 @@ const rows: Row[] = [
     expected: 'same',
   },
   { name: 'idle + sent → same', from: idle(), event: { kind: 'sent', socket: 'a' }, expected: 'same' },
+  { name: 'idle + sendFailed → same', from: idle(), event: { kind: 'sendFailed', socket: 'a' }, expected: 'same' },
+  // webSocketClose / webSocketError: the runtime no longer lists the socket, so the rebuilt room
+  // lacks it; it is upserted as closing (uid unknown: ''), so that the close is still replied to
   {
-    name: 'idle + peerClosed → same',
-    from: idle(UNKNOWN),
-    event: { kind: 'peerClosed', socket: 'a', code: 1000, reason: '' },
-    expected: 'same',
+    name: 'idle + peerClosed → live with that socket closing(peer), seen now, alarm kept',
+    from: idle(UNKNOWN, 100),
+    event: { kind: 'peerClosed', socket: 'a', code: 4001, reason: 'bye' },
+    expected: live([closing('a', peer(4001, 'bye'), 100, '')], [], UNKNOWN, 100),
+  },
+  {
+    name: 'idle + errored → live with that socket closing(fault), seen now, alarm kept',
+    from: idle(armed(3), 100),
+    event: { kind: 'errored', socket: 'a' },
+    expected: live([closing('a', FAULT, 100, '')], [], armed(3), 100),
   },
   { name: 'idle + closeDone → same', from: idle(), event: { kind: 'closeDone', socket: 'a' }, expected: 'same' },
   { name: 'idle + alarmFired → same', from: idle(armed(1)), event: { kind: 'alarmFired' }, expected: 'same' },
@@ -265,28 +314,54 @@ const rows: Row[] = [
     expected: live([open('a'), open('b')], [to('a', '1'), to('b', '2')]),
   },
 
-  // ---- live: peerClosed / closeDone
+  // ---- live: sendFailed (#24)
   {
-    name: 'live + peerClosed → conn and its deliveries dropped',
-    from: live([open('a'), open('b')], [to('a', '1'), to('b', '2')], UNKNOWN, 100),
-    event: { kind: 'peerClosed', socket: 'a', code: 1000, reason: '' },
-    expected: live([open('b')], [to('b', '2')], UNKNOWN, 100),
+    name: 'live + sendFailed → that conn closing(fault), all its deliveries dropped, the others stay',
+    from: live([open('a'), open('b')], [to('a', '1'), to('b', '2'), to('a', '3'), to('b', '4')]),
+    event: { kind: 'sendFailed', socket: 'a' },
+    expected: live([closing('a', FAULT), open('b')], [to('b', '2'), to('b', '4')]),
   },
   {
-    name: 'live + peerClosed of the last conn → idle, alarm kept',
-    from: live([open('a')], [to('a', '1')], armed(4), 100),
-    event: { kind: 'peerClosed', socket: 'a', code: 1001, reason: 'bye' },
-    expected: idle(armed(4), 100),
-  },
-  {
-    name: 'live + peerClosed of an unknown socket → same conns',
+    name: 'live + sendFailed for an unknown socket → same',
     from: live([open('a')], [to('a', '1')]),
-    event: { kind: 'peerClosed', socket: 'z', code: 1000, reason: '' },
-    expected: live([open('a')], [to('a', '1')]),
+    event: { kind: 'sendFailed', socket: 'z' },
+    expected: 'same',
+  },
+
+  // ---- live: peerClosed / errored / closeDone
+  {
+    name: 'live + peerClosed (listed) → that conn closing(peer), its deliveries dropped, others kept',
+    from: live([open('a', 1), open('b')], [to('a', '1'), to('b', '2'), to('a', '3')], UNKNOWN, 100),
+    event: { kind: 'peerClosed', socket: 'a', code: 1001, reason: 'bye' },
+    expected: live([closing('a', peer(1001, 'bye'), 1), open('b')], [to('b', '2')], UNKNOWN, 100),
+  },
+  {
+    name: 'live + peerClosed (not listed) → appended closing(peer), seen now, uid unknown',
+    from: live([open('a')], [to('a', '1')], UNKNOWN, 100),
+    event: { kind: 'peerClosed', socket: 'z', code: 1005, reason: '' },
+    expected: live([open('a'), closing('z', peer(1005, ''), 100, '')], [to('a', '1')], UNKNOWN, 100),
+  },
+  {
+    name: 'live + errored (listed) → that conn closing(fault), its deliveries dropped, others kept',
+    from: live([open('a'), open('b', 2)], [to('a', '1'), to('b', '2')], UNKNOWN, 100),
+    event: { kind: 'errored', socket: 'b' },
+    expected: live([open('a'), closing('b', FAULT, 2)], [to('a', '1')], UNKNOWN, 100),
+  },
+  {
+    name: 'live + errored (not listed) → appended closing(fault), seen now, uid unknown',
+    from: live([open('a')], [], UNKNOWN, 100),
+    event: { kind: 'errored', socket: 'z' },
+    expected: live([open('a'), closing('z', FAULT, 100, '')], [], UNKNOWN, 100),
   },
   {
     name: 'live + closeDone → conn and its deliveries dropped',
     from: live([stale('a'), open('b')], [to('b', '2')], NONE, 100),
+    event: { kind: 'closeDone', socket: 'a' },
+    expected: live([open('b')], [to('b', '2')], NONE, 100),
+  },
+  {
+    name: 'live + closeDone for a conn that still has deliveries → those are dropped too',
+    from: live([open('a'), open('b')], [to('a', '1'), to('b', '2')], NONE, 100),
     event: { kind: 'closeDone', socket: 'a' },
     expected: live([open('b')], [to('b', '2')], NONE, 100),
   },
@@ -347,6 +422,12 @@ describe('transition', () => {
     const settled = settle(machine.transition(from, event), machine, complete);
     expect(machine.fx(settled)).toEqual([]);
   });
+
+  it.each(rows)('settles when every send fails, after: $name', ({ config = alarmConfig, from, event }) => {
+    const machine = createRoomMachine<S>(config);
+    const settled = settle(machine.transition(from, event), machine, failSends);
+    expect(machine.fx(settled)).toEqual([]);
+  });
 });
 
 describe('fx', () => {
@@ -371,6 +452,15 @@ describe('fx', () => {
       expected: [
         { kind: 'close', socket: 'a', code: 1000, reason: 'idle timeout' },
         { kind: 'close', socket: 'b', code: 1000, reason: 'idle timeout' },
+      ],
+    },
+    {
+      name: 'live: a peer close is replied with its normalized code, a fault with 1011',
+      room: live([closing('a', peer(4001, 'bye')), closing('b', FAULT), closing('c', peer(1005, ''))], [], UNKNOWN),
+      expected: [
+        { kind: 'close', socket: 'a', code: 4001, reason: 'bye' },
+        { kind: 'close', socket: 'b', code: 1011, reason: 'internal error' },
+        { kind: 'close', socket: 'c', code: 1000, reason: '' },
       ],
     },
     { name: 'live, armed → no setAlarm', room: live([open('a')], [], armed(5)), expected: [] },
@@ -416,7 +506,7 @@ describe('settle (driver loop)', () => {
     const room = live([open('a')], [to('a', '1')], armed(1));
     const run = () => ({ kind: 'alarmFired' }) as const;
     expect(() => settle(room, machine, run)).toThrow(RoomDidNotSettleError);
-    expect(() => settle(room, machine, run)).toThrow('room did not settle within 2 effects');
+    expect(() => settle(room, machine, run)).toThrow('room did not settle within 3 effects');
     expect(new RoomDidNotSettleError(1).name).toBe('RoomDidNotSettleError');
   });
 });
@@ -449,5 +539,44 @@ describe('settle scales with the room', () => {
     });
     expect(ran).toEqual(['close', 'close', 'deleteAlarm']);
     expect(settled).toEqual(idle(NONE));
+  });
+
+  // A failed send swaps itself for a close (#24), so each send may cost two steps.
+  it.each([
+    {
+      name: 'the only send fails and the room empties',
+      room: live([open('a')], [to('a', '1')], UNKNOWN),
+      expected: ['send', 'close', 'deleteAlarm'],
+    },
+    {
+      name: 'every send fails and the room empties',
+      room: live([open('a'), open('b')], [to('a', '1'), to('b', '2')], UNKNOWN),
+      expected: ['send', 'close', 'send', 'close', 'deleteAlarm'],
+    },
+  ])('by default allows two steps per send plus the deleteAlarm: $name', ({ room, expected }) => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const ran: RoomEffect<S>['kind'][] = [];
+    const settled = settle(room, machine, (effect) => {
+      ran.push(effect.kind);
+      return failSends(effect);
+    });
+    expect(ran).toEqual(expected);
+    expect(settled).toEqual(idle(NONE));
+  });
+
+  it('a failed send closes that socket with 1011 and the other deliveries still run', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const ran: RoomEffect<S>[] = [];
+    const room = live([open('a'), open('b')], [to('a', '1'), to('b', '1')], armed(1));
+    const settled = settle(room, machine, (effect) => {
+      ran.push(effect);
+      return effect.kind === 'send' && effect.socket === 'a' ? failSends(effect) : complete(effect);
+    });
+    expect(ran).toEqual([
+      { kind: 'send', socket: 'a', data: '1' },
+      { kind: 'close', socket: 'a', code: 1011, reason: 'internal error' },
+      { kind: 'send', socket: 'b', data: '1' },
+    ]);
+    expect(settled).toEqual(live([open('b')], [], armed(1)));
   });
 });

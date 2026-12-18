@@ -348,6 +348,29 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   `getWebSockets()`; after a server `close()` it stays listed as `CLOSING`. `close()` throws for
   1005/1006/1015/999/5000 (input for T5's normalization).
 
+## 5.2 T5 as implemented (#24)
+
+- `CloseCause` gains `peer { code, reason }` and `fault`; `RoomEvent` gains `sendFailed` and `errored`.
+- `peerClosed` / `errored` upsert the socket as `closing` from `idle` and `live`. The runtime no
+  longer lists the socket inside `webSocketClose`, so the rebuilt room usually lacks it: the
+  upserted conn gets `uid: ''` and `lastSeenAt: now` (a listed conn keeps its fields). Its
+  deliveries are dropped.
+- `sendFailed` marks a known conn `closing(fault)` and drops all its deliveries; the other
+  deliveries stay. An unknown socket: same room (as in the spec).
+- `closeFrame`: `fault` → 1011 `"internal error"`; `peer` echoes code and reason, but maps codes
+  that workerd's `ws.close()` rejects to 1000. Probed in workerd (kept as an e2e table): it
+  rejects < 1000, > 4999 and **1004**, 1005, 1006, 1015; it accepts 1016–2999. The plan's list
+  missed 1004.
+- `settle`'s default bound is `2 * fx(room).length + 1`: `sendFailed` swaps its `send` for a
+  `close`, so each send can cost two steps (one socket whose send fails in a room that then
+  empties: send, close, deleteAlarm). The spec's fixed `MAX_EFFECTS` does not model this bound;
+  unit tests do ("settles when every send fails", "two steps per send").
+- `closeDone` still drops any delivery left for the socket (unreachable: a `closing` conn has none).
+- Driver: `send` / `close` in `try`; `webSocketError` logs, then dispatches `errored`.
+- `specs/room.qnt` already modelled #24 (`SendFailed`, `Errored`, `upsertClosing`, `closeRt`), so
+  it is unchanged.
+- The O(n²) settle cost noted in §5.1 is unchanged and still needs a decision before release.
+
 ## 6. Open decisions for the user
 
 1. **`sessions`.** A deprecated getter (TS2610 for subclasses that redeclare it) or plain

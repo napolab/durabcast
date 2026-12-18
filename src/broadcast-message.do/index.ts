@@ -107,8 +107,15 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     this.broadcast(message);
   }
 
+  // The close is replied to with the same code (normalized to one ws.close() accepts) and reason.
   webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): void {
     this.dispatch({ kind: 'peerClosed', socket: ws, code, reason }, { kind: 'unknown' });
+  }
+
+  // The socket is closed with 1011.
+  webSocketError(ws: WebSocket, error: unknown): void {
+    console.error('durabcast: webSocketError', error);
+    this.dispatch({ kind: 'errored', socket: ws }, { kind: 'unknown' });
   }
 
   fetch(request: Request): Response | Promise<Response> {
@@ -150,11 +157,19 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
 
   private run(effect: RoomEffect<WebSocket>): RoomEvent<WebSocket> {
     switch (effect.kind) {
+      // A throwing send fails only that socket: the room closes it and keeps delivering (#24).
       case 'send':
-        effect.socket.send(effect.data);
-        return { kind: 'sent', socket: effect.socket };
+        try {
+          effect.socket.send(effect.data);
+          return { kind: 'sent', socket: effect.socket };
+        } catch {
+          return { kind: 'sendFailed', socket: effect.socket };
+        }
+      // The socket may already be closed by the runtime (a reply to a peer close): nothing to do.
       case 'close':
-        effect.socket.close(effect.code, effect.reason);
+        try {
+          effect.socket.close(effect.code, effect.reason);
+        } catch {}
         return { kind: 'closeDone', socket: effect.socket };
       // Storage writes are ordered and the output gate holds outgoing messages until they are
       // durable, so the completion is dispatched without awaiting.

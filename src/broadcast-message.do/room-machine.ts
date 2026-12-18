@@ -16,7 +16,10 @@ export type RoomConfig = {
     | { readonly kind: 'alarm'; readonly interval: number; readonly timeout: number };
 };
 
-export type CloseCause = { readonly kind: 'stale' };
+export type CloseCause =
+  | { readonly kind: 'peer'; readonly code: number; readonly reason: string } // reply to a peer close (#24)
+  | { readonly kind: 'fault' } // webSocketError or a failed send (#24)
+  | { readonly kind: 'stale' };
 
 export type ConnPhase = { readonly kind: 'open' } | { readonly kind: 'closing'; readonly cause: CloseCause };
 
@@ -54,7 +57,9 @@ export type RoomEvent<S> =
   | { readonly kind: 'published'; readonly data: Data; readonly target: Target<S> }
   | { readonly kind: 'clientMessage'; readonly socket: S; readonly data: Data }
   | { readonly kind: 'sent'; readonly socket: S }
+  | { readonly kind: 'sendFailed'; readonly socket: S }
   | { readonly kind: 'peerClosed'; readonly socket: S; readonly code: number; readonly reason: string }
+  | { readonly kind: 'errored'; readonly socket: S }
   | { readonly kind: 'closeDone'; readonly socket: S }
   | { readonly kind: 'alarmFired' }
   | { readonly kind: 'alarmSet'; readonly at: number }
@@ -107,12 +112,22 @@ export const lastSeenOf = (socket: { readonly connectedAt: number; readonly auto
 export const isStale = (conn: { readonly lastSeenAt: number }, now: number, timeout: number): boolean =>
   now - conn.lastSeenAt >= timeout;
 
+// Codes ws.close() rejects in workerd (pinned in the e2e test): the runtime reports 1005 / 1006
+// for a close without a status / an abnormal one, so they can reach webSocketClose.
+const UNSENDABLE_CODES: readonly number[] = [1004, 1005, 1006, 1015];
+const sendableCode = (code: number): number =>
+  code < 1000 || code > 4999 || UNSENDABLE_CODES.includes(code) ? 1000 : code;
+
 export const closeFrame = (cause: CloseCause): { readonly code: number; readonly reason: string } => {
   switch (cause.kind) {
+    case 'peer':
+      return { code: sendableCode(cause.code), reason: cause.reason };
+    case 'fault':
+      return { code: 1011, reason: 'internal error' };
     case 'stale':
       return { code: 1000, reason: 'idle timeout' };
     default: {
-      const _exhaustive: never = cause.kind;
+      const _exhaustive: never = cause;
       return _exhaustive;
     }
   }
@@ -149,6 +164,33 @@ const enqueue = <S>(room: Live<S>, targets: readonly Conn<S>[], data: Data): Roo
   outbox: [...room.outbox, ...targets.map((conn) => ({ socket: conn.socket, data }))],
 });
 
+const markClosing = <S>(room: Live<S>, closing: readonly S[], cause: CloseCause): Room<S> =>
+  roomOf(
+    room,
+    room.conns.map((conn) => (closing.includes(conn.socket) ? { ...conn, phase: { kind: 'closing', cause } } : conn)),
+    room.outbox.filter((delivery) => !closing.includes(delivery.socket)),
+  );
+
+// webSocketClose / webSocketError: the runtime no longer lists the socket, so the rebuilt room
+// usually lacks it. It is (re)inserted as closing, so that fx still closes it (the reply).
+const upsertClosing = <S>(
+  base: { readonly now: number; readonly alarm: Alarm },
+  conns: readonly Conn<S>[],
+  outbox: readonly Delivery<S>[],
+  socket: S,
+  cause: CloseCause,
+): Room<S> => {
+  const phase: ConnPhase = { kind: 'closing', cause };
+  const known = conns.some((conn) => conn.socket === socket);
+  return roomOf(
+    base,
+    known
+      ? conns.map((conn) => (conn.socket === socket ? { ...conn, phase } : conn))
+      : [...conns, { socket, uid: '', lastSeenAt: base.now, phase }],
+    outbox.filter((delivery) => delivery.socket !== socket),
+  );
+};
+
 const drop = <S>(room: Live<S>, socket: S): Room<S> =>
   roomOf(
     room,
@@ -176,10 +218,14 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         return { ...room, alarm: { kind: 'armed', at: event.at } };
       case 'alarmDeleted':
         return { ...room, alarm: { kind: 'none' } };
+      case 'peerClosed':
+        return upsertClosing(room, [], [], event.socket, { kind: 'peer', code: event.code, reason: event.reason });
+      case 'errored':
+        return upsertClosing(room, [], [], event.socket, { kind: 'fault' });
       case 'published':
       case 'clientMessage':
       case 'sent':
-      case 'peerClosed':
+      case 'sendFailed':
       case 'closeDone':
       case 'alarmFired':
         return room;
@@ -209,19 +255,28 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         return enqueue(room, room.conns.filter(isOpen), event.data);
       case 'sent':
         return { ...room, outbox: removeFirstDelivery(room.outbox, event.socket) };
-      // the server does not reply to a peer close yet (#24): the conn is simply gone
+      // a failed send closes that socket (1011); the deliveries to the others stay (#24)
+      case 'sendFailed':
+        return room.conns.some((conn) => conn.socket === event.socket)
+          ? markClosing(room, [event.socket], { kind: 'fault' })
+          : room;
       case 'peerClosed':
+        return upsertClosing(room, room.conns, room.outbox, event.socket, {
+          kind: 'peer',
+          code: event.code,
+          reason: event.reason,
+        });
+      case 'errored':
+        return upsertClosing(room, room.conns, room.outbox, event.socket, { kind: 'fault' });
       case 'closeDone':
         return drop(room, event.socket);
       case 'alarmFired': {
         if (autoClose.kind === 'off') return room;
-        const closing = room.conns.filter((conn) => isOpen(conn) && isStale(conn, room.now, autoClose.timeout));
-        return roomOf(
+        const stale = room.conns.filter((conn) => isOpen(conn) && isStale(conn, room.now, autoClose.timeout));
+        return markClosing(
           room,
-          room.conns.map((conn) =>
-            closing.includes(conn) ? { ...conn, phase: { kind: 'closing', cause: { kind: 'stale' } } } : conn,
-          ),
-          room.outbox.filter((delivery) => !closing.some((conn) => conn.socket === delivery.socket)),
+          stale.map((conn) => conn.socket),
+          { kind: 'stale' },
         );
       }
       case 'alarmSet':
@@ -285,15 +340,16 @@ export class RoomDidNotSettleError extends Error {
 }
 
 // The driver loop: run the first pending effect, feed its completion event back, until `fx`
-// is empty. Every completion event removes its own effect and adds none, except that a room
-// emptied by `closeDone` may then owe one `deleteAlarm`. So a room settles within
-// `fx(room).length + 1` steps (see the "settles" table test); the bound, sized to the room,
-// only turns a modelling bug into an error.
+// is empty. Every completion event removes its own effect. It adds none, except that
+// `sendFailed` swaps its `send` for one `close` of that socket (#24), and a room emptied by
+// `closeDone` may then owe one `deleteAlarm`. So a room settles within
+// `2 * fx(room).length + 1` steps (see the "settles" table tests); the bound, sized to the
+// room, only turns a modelling bug into an error.
 export const settle = <S>(
   room: Room<S>,
   machine: RoomMachine<S>,
   run: (effect: RoomEffect<S>) => RoomEvent<S>,
-  maxSteps = machine.fx(room).length + 1,
+  maxSteps = 2 * machine.fx(room).length + 1,
 ): Room<S> => {
   let current = room;
   for (let step = 0; ; step++) {
