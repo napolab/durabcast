@@ -1,0 +1,83 @@
+name: Verify
+on:
+  pull_request:
+    branches:
+      - "**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref }}
+  cancel-in-progress: true
+
+env:
+  PNPM_VERSION: 10.15.1
+  MUTATOR_VERSION: 0.5.9
+  QUINT_VERSION: 0.35.0
+
+jobs:
+  # Mutation testing on the PR diff. Gate: mutator.config.json marks
+  # src/broadcast-message.do/room-machine.ts as `critical`, so every mutant there
+  # must be killed or accepted in mutator.accepted.json (a 100% break for that
+  # file); any other undetected mutant shows up as a warning annotation.
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Cache node_modules
+        uses: ./.github/actions/cache-node-modules
+        with:
+          path: "**/node_modules"
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Run mutator
+        uses: mizchi/mutator@v0.5.9
+        with:
+          version: ${{ env.MUTATOR_VERSION }}
+          since: origin/${{ github.base_ref }}
+          args: --reporter text --reporter json --reporter html
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report
+          path: .mutator/report
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  # Typecheck and simulate the Quint model of the room (specs/room.qnt).
+  spec-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Cache Quint
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm/_npx
+          key: ${{ runner.os }}-npx-quint-${{ env.QUINT_VERSION }}
+
+      - name: Check the Quint spec
+        run: pnpm spec:check

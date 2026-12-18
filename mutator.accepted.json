@@ -1,0 +1,50 @@
+{
+  "1dgokmpzn9b": {
+    "reason": "equivalent: sendableCode maps an invalid code to 1000, so code 1000 yields 1000 whether `< 1000` or `<= 1000` rejects it (999 and 1000 are both table rows)",
+    "where": "src/broadcast-message.do/room-machine.ts:119 code < 1000 -> code <= 1000"
+  },
+  "1e3lpc9jcsf": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:270:16 { const _exhaustive: never = room; return _exhaustive; } -> {}"
+  },
+  "1p8lxdm6cf9": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:657:14 { const _exhaustive: never = event; return _exhaustive; } -> {}"
+  },
+  "1rmvgbwi8fo": {
+    "reason": "equivalent: a legacy entry is a plain string, whose .digest is undefined and never equals a digest (a string), so judge returns conflict for it whether or not typeof excludes strings first (the legacy rows pin the conflict)",
+    "where": "src/broadcast-message.do/room-machine.ts:270:27 'string' -> ''"
+  },
+  "1vo5poon8id": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:548:16 { const _exhaustive: never = event; return _exhaustive; } -> {}"
+  },
+  "1yc8x9iyoat": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:470:16 { const _exhaustive: never = run; return _exhaustive; } -> {}"
+  },
+  "20el08p2hmz": {
+    "reason": "equivalent: a legacy entry is a plain string, whose .digest is undefined and never equals a digest (a string), so judge returns conflict for it whether or not typeof excludes strings first (the legacy rows pin the conflict)",
+    "where": "src/broadcast-message.do/room-machine.ts:270:10 typeof entry !== 'string' -> true"
+  },
+  "26gse9fhfli": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:450:16 { const _exhaustive: never = event; return _exhaustive; } -> {}"
+  },
+  "bujovwaro7": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:423:20 { const _exhaustive: never = verdict; return _exhaustive; } -> {}"
+  },
+  "hss3pqqlfc": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:244:16 { const _exhaustive: never = room; return _exhaustive; } -> {}"
+  },
+  "ls7xcfrq3f": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:504:20 { const _exhaustive: never = verdict; return _exhaustive; } -> {}"
+  },
+  "zvk0wjvvm1": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:129:16 { const _exhaustive: never = cause; return _exhaustive; } -> {}"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "./node_modules/@mizchi/mutator/schema/mutator.config.schema.json",
+  "include": [
+    "src/broadcast-message.do/room-machine.ts",
+    "src/broadcast-message.do/message-digest.ts",
+    "src/broadcast-message.do/app/uid-query.ts"
+  ],
+  "exclude": ["**/*.test.ts"],
+  "runner": "vitest",
+  "vitestConfig": "vitest.unit.config.ts",
+  "typecheck": false,
+  "thresholds": { "high": 100, "low": 90 },
+  "critical": ["src/broadcast-message.do/room-machine.ts"]
+}
