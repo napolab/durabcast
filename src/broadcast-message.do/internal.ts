@@ -2,6 +2,7 @@ import type { BroadcastMessageAppType, BroadcastMessageOptions, BroadcastOptions
 
 export interface InternalBroadcastMessage extends DurableObject {
   // constants
+  readonly CLIENT_MESSAGES: 'relay' | 'ignore';
   readonly AUTO_CLOSE: boolean;
   readonly INTERVAL: number;
   readonly TIMEOUT: number;

@@ -209,19 +209,96 @@ describe('BroadcastMessage Durable Object', () => {
     });
   });
 
+  // #22: a client frame is a clientMessage event of the room, not a this.broadcast() call
   describe('WebSocket Message Handling', () => {
-    it('handles WebSocket messages correctly', async () => {
+    it.each([
+      { clientMessages: undefined, delivered: 1 },
+      { clientMessages: 'relay', delivered: 1 },
+      { clientMessages: 'ignore', delivered: 0 },
+    ] as const)(
+      'clientMessages: $clientMessages → each socket receives $delivered',
+      async ({ clientMessages, delivered }) => {
+        const id = env.BROADCAST_MESSAGE.newUniqueId();
+        const stub = env.BROADCAST_MESSAGE.get(id);
+
+        await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+          // undefined: a subclass `options` without the key (the README pattern) falls back to 'relay'
+          if (clientMessages === undefined) instance.options.clientMessages = undefined;
+          else instance.options.clientMessages = clientMessages;
+          await instance.createRoom('room1', 'user1');
+          await instance.createRoom('room1', 'user2');
+          const byUid = (uid: string) => state.getWebSockets().find((ws) => ws.deserializeAttachment().uid === uid)!;
+          const sender = byUid('user1');
+          const other = byUid('user2');
+          vi.spyOn(sender, 'send');
+          vi.spyOn(other, 'send');
+          vi.spyOn(instance, 'broadcast');
+
+          await instance.webSocketMessage?.(sender, 'message');
+
+          // relayed to every open socket, the sender included (as before #22)
+          expect(sender.send).toHaveBeenCalledTimes(delivered);
+          expect(other.send).toHaveBeenCalledTimes(delivered);
+          if (delivered > 0) {
+            expect(sender.send).toHaveBeenCalledWith('message');
+            expect(other.send).toHaveBeenCalledWith('message');
+          }
+          expect(instance.broadcast).not.toHaveBeenCalled();
+        });
+      },
+    );
+
+    it('in ignore mode, broadcast() from the server still reaches every socket', async () => {
       const id = env.BROADCAST_MESSAGE.newUniqueId();
       const stub = env.BROADCAST_MESSAGE.get(id);
 
       await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+        instance.options.clientMessages = 'ignore';
         await instance.createRoom('room1', 'user1');
-        const server = state.getWebSockets().at(0)!;
-        vi.spyOn(instance, 'broadcast');
+        const [server] = state.getWebSockets();
+        vi.spyOn(server, 'send');
 
-        await instance.webSocketMessage?.(server, 'message');
-        expect(instance.broadcast).toHaveBeenCalledWith('message');
+        await instance.webSocketMessage?.(server, 'from client');
+        instance.broadcast('from server');
+
+        expect(server.send).toHaveBeenCalledTimes(1);
+        expect(server.send).toHaveBeenCalledWith('from server');
       });
+    });
+
+    it('in ignore mode, a client frame over a real socket reaches no other client', async () => {
+      const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+        instance.options.clientMessages = 'ignore';
+      });
+      const connect = async (uid: string) => {
+        const res = await stub.fetch(`http://localhost/rooms/room1?uid=${uid}`, { headers: { Upgrade: 'websocket' } });
+        const client = res.webSocket;
+        if (client === null) throw new Error('no websocket');
+        client.accept();
+        return client;
+      };
+      const speaker = await connect('user1');
+      const listener = await connect('user2');
+      const received: [string, unknown][] = [];
+      speaker.addEventListener('message', (event) => received.push(['user1', event.data]));
+      listener.addEventListener('message', (event) => received.push(['user2', event.data]));
+
+      speaker.send('from client');
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+        instance.broadcast('from server');
+      });
+      await vi.waitFor(() => expect(received).toHaveLength(2));
+      // a sentinel after the client frame: anything relayed would have arrived before it
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+        instance.broadcast('sentinel');
+      });
+      await vi.waitFor(() => expect(received).toHaveLength(4));
+
+      // per socket, in order (the order across sockets is not defined)
+      const of = (uid: string) => received.filter(([to]) => to === uid).map(([, data]) => data);
+      expect(of('user1')).toEqual(['from server', 'sentinel']);
+      expect(of('user2')).toEqual(['from server', 'sentinel']);
     });
   });
 

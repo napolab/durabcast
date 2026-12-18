@@ -334,7 +334,7 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
 - `lastSeenOf` is `autoResponseAt ?? connectedAt` (what `isAliveSocket` always did), not `max`: an
   existing e2e case mocks an auto-response older than `connectedAt`. Identical in production.
 - `webSocketMessage` still calls `this.broadcast(message)`; the `clientMessage` row exists and is
-  table-tested, but the driver uses it only from T6.
+  table-tested, but the driver uses it only from T6 (done: see §5.3).
 - The driver loop is the pure `settle(room, machine, run, maxSteps = fx(room).length + 1)` in `room-machine.ts`;
   `dispatch` in `index.ts` is `settle(transition(rebuild(snapshot(alarm)), event), machine, run)`.
   The effect-order test is a unit test on `settle`. The bound is sized to the room (a fixed
@@ -370,6 +370,24 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
 - `specs/room.qnt` already modelled #24 (`SendFailed`, `Errored`, `upsertClosing`, `closeRt`), so
   it is unchanged.
 - The O(n²) settle cost noted in §5.1 is unchanged and still needs a decision before release.
+
+## 5.3 T6 as implemented (#22)
+
+- `RoomConfig.clientMessages: 'relay' | 'ignore'`; `toRoomConfig` defaults it to `'relay'` independently of
+  `autoClose` (one field, both branches).
+- `live + clientMessage`: `relay` enqueues to every `open` conn (sender included, as before); `ignore`
+  returns the same room. `idle + clientMessage` is the same room in both modes. The lazy sweep on this
+  edge comes with T8.
+- Driver: `webSocketMessage` dispatches `clientMessage` with alarm `unknown`; it no longer calls
+  `this.broadcast()` (decision §6.4). The mode comes from a new `CLIENT_MESSAGES` getter, like the
+  other options, so subclasses can override it.
+- e2e: "handles WebSocket messages" is now a table over `undefined` / `relay` / `ignore` with send
+  spies on two sockets (relay is the control for ignore), plus `broadcast()` still delivering in ignore
+  mode and a real-socket case where a client frame reaches nobody.
+- `specs/room.qnt` already modelled #22 (`CLIENT_MODE`, `RELAYS`, `ignoreNoClientFrames`), so it is
+  unchanged.
+- The 10 001-socket `settle` unit test gets a 60 s timeout: it exceeded vitest's 5 s default under
+  mutator's instrumentation (O(n²), §5.1).
 
 ## 6. Open decisions for the user
 

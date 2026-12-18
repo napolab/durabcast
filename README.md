@@ -18,6 +18,7 @@
 - **Message Broadcasting**
 
   - Broadcast messages to other connected clients.
+  - Choose whether client frames are relayed (`clientMessages: 'relay'`, the default) or dropped (`'ignore'`).
   - Override `webSocketMessage` to customize message handling.
 
 - **Connection Alive Check**
@@ -445,6 +446,49 @@ class CustomBroadcastMessage extends BroadcastMessage {
   }
 }
 ```
+
+### Client Messages (`clientMessages`)
+
+The `clientMessages` option decides what the default `webSocketMessage` does with a frame that a client sends:
+
+| Value               | Behaviour                                                                     |
+| ------------------- | ----------------------------------------------------------------------------- |
+| `'relay'` (default) | The frame is sent to every open socket in the room, **the sender included**.  |
+| `'ignore'`          | The frame is dropped. Nothing is sent to anyone.                              |
+
+`broadcast()` is not affected by this option: it always delivers.
+
+Relayed frames are delivered by the room directly and do not go through `this.broadcast()`. If you overrode `broadcast` to observe or filter client frames, override `webSocketMessage` instead. An overridden `webSocketMessage` replaces the default handler, so `clientMessages` has no effect on it.
+
+With `'ignore'` the Durable Object still wakes up for every client frame (and is billed for it). The frame is only dropped. To keep a client from waking the object, do not send frames from it.
+
+#### Publish only over RPC
+
+To make a room read-only for clients, so that only your Worker can publish (for example after it authenticates or validates a request), set `clientMessages: 'ignore'` and call `broadcast()` over RPC:
+
+```ts
+import { BroadcastMessage, type BroadcastMessageOptions } from "durabcast";
+
+export class ReadOnlyRoom extends BroadcastMessage {
+  protected options: BroadcastMessageOptions = {
+    clientMessages: "ignore", // clients can listen, not publish
+  };
+}
+```
+
+```ts
+// in your Worker (see Basic Usage for the full app)
+app.post("/rooms/:roomId/broadcast", async (c) => {
+  // authenticate / validate here
+  const stub = c.env.BROADCAST_MESSAGE.get(
+    c.env.BROADCAST_MESSAGE.idFromName(c.req.param("roomId")),
+  );
+  await stub.broadcast(await c.req.text());
+  return c.json(null, 200);
+});
+```
+
+Auto-responses such as `ping` / `pong` (`requestResponsePair`) are answered by the runtime and keep working in either mode.
 
 ### Socket Failures and the Close Handshake
 

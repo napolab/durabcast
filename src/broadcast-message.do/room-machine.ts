@@ -11,6 +11,7 @@ export const DEFAULT_INTERVAL = 30 * 1000;
 export const DEFAULT_TIMEOUT = 60 * 1000;
 
 export type RoomConfig = {
+  readonly clientMessages: 'relay' | 'ignore'; // #22
   readonly autoClose:
     | { readonly kind: 'off' }
     | { readonly kind: 'alarm'; readonly interval: number; readonly timeout: number };
@@ -90,17 +91,18 @@ export type RoomMachine<S> = {
 };
 
 export const toRoomConfig = (
-  options: Pick<BroadcastMessageOptions, 'autoClose' | 'interval' | 'timeout'>,
-): RoomConfig =>
-  options.autoClose === false
-    ? { autoClose: { kind: 'off' } }
-    : {
-        autoClose: {
+  options: Pick<BroadcastMessageOptions, 'clientMessages' | 'autoClose' | 'interval' | 'timeout'>,
+): RoomConfig => ({
+  clientMessages: options.clientMessages ?? 'relay',
+  autoClose:
+    options.autoClose === false
+      ? { kind: 'off' }
+      : {
           kind: 'alarm',
           interval: options.interval ?? DEFAULT_INTERVAL,
           timeout: options.timeout ?? DEFAULT_TIMEOUT,
         },
-      };
+});
 
 export const alarmOf = (stored: number | null): Alarm =>
   stored === null ? { kind: 'none' } : { kind: 'armed', at: stored };
@@ -204,7 +206,7 @@ const removeFirstDelivery = <S>(outbox: readonly Delivery<S>[], socket: S): read
 };
 
 export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
-  const { autoClose } = config;
+  const { autoClose, clientMessages } = config;
 
   const fromIdle = (room: Extract<Room<S>, { kind: 'idle' }>, event: RoomEvent<S>): Room<S> => {
     switch (event.kind) {
@@ -251,8 +253,9 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         );
         return enqueue(room, targets, event.data);
       }
+      // #22: relay to every open conn, the sender included (as before); ignore drops the frame
       case 'clientMessage':
-        return enqueue(room, room.conns.filter(isOpen), event.data);
+        return clientMessages === 'relay' ? enqueue(room, room.conns.filter(isOpen), event.data) : room;
       case 'sent':
         return { ...room, outbox: removeFirstDelivery(room.outbox, event.socket) };
       // a failed send closes that socket (1011); the deliveries to the others stay (#24)

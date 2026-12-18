@@ -22,8 +22,10 @@ import {
 // Sockets are opaque handles to the machine: plain strings stand in for them here.
 type S = string;
 
-const alarmConfig: RoomConfig = { autoClose: { kind: 'alarm', interval: 30, timeout: 60 } };
-const offConfig: RoomConfig = { autoClose: { kind: 'off' } };
+const alarmConfig: RoomConfig = { clientMessages: 'relay', autoClose: { kind: 'alarm', interval: 30, timeout: 60 } };
+const offConfig: RoomConfig = { clientMessages: 'relay', autoClose: { kind: 'off' } };
+const ignoreConfig: RoomConfig = { clientMessages: 'ignore', autoClose: { kind: 'alarm', interval: 30, timeout: 60 } };
+const ignoreOffConfig: RoomConfig = { clientMessages: 'ignore', autoClose: { kind: 'off' } };
 
 const NONE: Alarm = { kind: 'none' };
 const UNKNOWN: Alarm = { kind: 'unknown' };
@@ -91,12 +93,40 @@ const everyone = { uid: [], excludes: [] } as const;
 
 describe('toRoomConfig', () => {
   it.each([
-    { options: {}, expected: { autoClose: { kind: 'alarm', interval: 30_000, timeout: 60_000 } } },
-    { options: { autoClose: true }, expected: { autoClose: { kind: 'alarm', interval: 30_000, timeout: 60_000 } } },
-    { options: { autoClose: false, interval: 1, timeout: 2 }, expected: { autoClose: { kind: 'off' } } },
-    { options: { interval: 5, timeout: 7 }, expected: { autoClose: { kind: 'alarm', interval: 5, timeout: 7 } } },
-    { options: { interval: 0, timeout: 0 }, expected: { autoClose: { kind: 'alarm', interval: 0, timeout: 0 } } },
-  ])('$options', ({ options, expected }) => {
+    {
+      options: {},
+      expected: { clientMessages: 'relay', autoClose: { kind: 'alarm', interval: 30_000, timeout: 60_000 } },
+    },
+    {
+      options: { autoClose: true },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'alarm', interval: 30_000, timeout: 60_000 } },
+    },
+    {
+      options: { autoClose: false, interval: 1, timeout: 2 },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'off' } },
+    },
+    {
+      options: { interval: 5, timeout: 7 },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'alarm', interval: 5, timeout: 7 } },
+    },
+    {
+      options: { interval: 0, timeout: 0 },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'alarm', interval: 0, timeout: 0 } },
+    },
+    // #22: clientMessages is independent of autoClose (both branches)
+    {
+      options: { clientMessages: 'relay' },
+      expected: { clientMessages: 'relay', autoClose: { kind: 'alarm', interval: 30_000, timeout: 60_000 } },
+    },
+    {
+      options: { clientMessages: 'ignore' },
+      expected: { clientMessages: 'ignore', autoClose: { kind: 'alarm', interval: 30_000, timeout: 60_000 } },
+    },
+    {
+      options: { clientMessages: 'ignore', autoClose: false },
+      expected: { clientMessages: 'ignore', autoClose: { kind: 'off' } },
+    },
+  ] as const)('$options', ({ options, expected }) => {
     expect(toRoomConfig(options)).toEqual(expected);
   });
 });
@@ -210,7 +240,14 @@ const rows: Row[] = [
     expected: 'same',
   },
   {
-    name: 'idle + clientMessage → same',
+    name: 'idle + clientMessage (relay) → same',
+    from: idle(),
+    event: { kind: 'clientMessage', socket: 'a', data: 'x' },
+    expected: 'same',
+  },
+  {
+    name: 'idle + clientMessage (ignore) → same',
+    config: ignoreConfig,
     from: idle(),
     event: { kind: 'clientMessage', socket: 'a', data: 'x' },
     expected: 'same',
@@ -298,6 +335,35 @@ const rows: Row[] = [
     from: live([open('a'), stale('b'), open('c')]),
     event: { kind: 'clientMessage', socket: 'a', data: 'hi' },
     expected: live([open('a'), stale('b'), open('c')], [to('a', 'hi'), to('c', 'hi')]),
+  },
+  {
+    name: 'live + clientMessage (relay, autoClose off) → relayed, appended after the pending outbox',
+    config: offConfig,
+    from: live([open('a'), open('b')], [to('b', '0')]),
+    event: { kind: 'clientMessage', socket: 'b', data: 'hi' },
+    expected: live([open('a'), open('b')], [to('b', '0'), to('a', 'hi'), to('b', 'hi')]),
+  },
+  // #22: in ignore mode a client frame reaches no socket, the sender included
+  {
+    name: 'live + clientMessage (ignore) → same',
+    config: ignoreConfig,
+    from: live([open('a'), stale('b'), open('c')], [to('c', '0')]),
+    event: { kind: 'clientMessage', socket: 'a', data: 'hi' },
+    expected: 'same',
+  },
+  {
+    name: 'live + clientMessage (ignore, autoClose off) → same',
+    config: ignoreOffConfig,
+    from: live([open('a')]),
+    event: { kind: 'clientMessage', socket: 'a', data: 'hi' },
+    expected: 'same',
+  },
+  {
+    name: 'live + published (ignore) → still delivered: ignore only governs client frames',
+    config: ignoreConfig,
+    from: live([open('a'), open('b')]),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([open('a'), open('b')], [to('a', 'x'), to('b', 'x')]),
   },
 
   // ---- live: sent
@@ -527,7 +593,8 @@ describe('settle scales with the room', () => {
       return complete(effect);
     });
     expect(sends).toBe(10_001);
-  });
+    // settle is O(n²) (plan §5.1): about 1.6 s here, more under mutator's instrumentation
+  }, 60_000);
 
   it('by default allows one step per pending effect plus the deleteAlarm of a room that empties', () => {
     const machine = createRoomMachine<S>(alarmConfig);

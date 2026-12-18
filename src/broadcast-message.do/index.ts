@@ -22,6 +22,7 @@ import type { BroadcastMessageOptions, BroadcastOptions, WebSocketAttachment } f
 type BroadcastMessageAppType = ReturnType<typeof createApp>;
 class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']> {
   protected options: BroadcastMessageOptions = {
+    clientMessages: 'relay',
     autoClose: true,
     interval: DEFAULT_INTERVAL,
     timeout: DEFAULT_TIMEOUT,
@@ -30,6 +31,9 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
       response: 'pong',
     },
   };
+  protected get CLIENT_MESSAGES(): 'relay' | 'ignore' {
+    return this.options.clientMessages ?? 'relay';
+  }
   protected get AUTO_CLOSE() {
     return this.options.autoClose ?? true;
   }
@@ -103,8 +107,10 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     return !isStale({ lastSeenAt }, Date.now(), this.TIMEOUT);
   }
 
+  // A client frame is relayed to every open socket (the sender included) or dropped, as the
+  // `clientMessages` option says (#22). It does not go through this.broadcast().
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    this.broadcast(message);
+    this.dispatch({ kind: 'clientMessage', socket: ws, data: message }, { kind: 'unknown' });
   }
 
   // The close is replied to with the same code (normalized to one ws.close() accepts) and reason.
@@ -150,7 +156,12 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   // Nothing is awaited in between, so no other event can observe a half-settled room.
   private dispatch(event: RoomEvent<WebSocket>, alarm: Alarm): void {
     const machine = createRoomMachine<WebSocket>(
-      toRoomConfig({ autoClose: this.AUTO_CLOSE, interval: this.INTERVAL, timeout: this.TIMEOUT }),
+      toRoomConfig({
+        clientMessages: this.CLIENT_MESSAGES,
+        autoClose: this.AUTO_CLOSE,
+        interval: this.INTERVAL,
+        timeout: this.TIMEOUT,
+      }),
     );
     settle(machine.transition(rebuild(this.snapshot(alarm)), event), machine, (effect) => this.run(effect));
   }
