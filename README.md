@@ -165,12 +165,13 @@ new_classes = ["BroadcastMessage"]
 
 ### `index.ts`
 
+The example validates input with `hono/validator`, so it needs no extra dependency. Any Hono validator (for example `@hono/zod-validator`) works the same way.
+
 ```ts
 import { BroadcastMessage, type BroadcastMessageAppType } from "durabcast";
-import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { hc } from "hono/client";
-import { z } from "zod";
+import { validator } from "hono/validator";
 import { upgrade } from "durabcast/helpers/upgrade";
 
 type Env = {
@@ -185,7 +186,13 @@ const route = app
   .get(
     "/rooms/:roomId",
     upgrade(),
-    zValidator("query", z.object({ uid: z.string() })),
+    validator("query", (query, c) => {
+      const uid = query.uid;
+      if (typeof uid !== "string" || uid.length === 0) {
+        return c.text("uid is required", 400);
+      }
+      return { uid };
+    }),
     async (c) => {
       const roomId = c.req.param("roomId");
       const uid = c.req.valid("query").uid;
@@ -212,7 +219,17 @@ const route = app
   )
   .post(
     "/rooms/:roomId/broadcast",
-    zValidator("json", z.object({ message: z.string() })),
+    validator("json", (body: unknown, c) => {
+      if (
+        typeof body !== "object" ||
+        body === null ||
+        !("message" in body) ||
+        typeof body.message !== "string"
+      ) {
+        return c.text("message must be a string", 400);
+      }
+      return { message: body.message };
+    }),
     async (c) => {
       const roomId = c.req.param("roomId");
       const id = c.env.BROADCAST_MESSAGE.idFromName(roomId);

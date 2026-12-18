@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/@mizchi/mutator/schema/mutator.config.schema.json",
-  "include": ["src/broadcast-message.do/room-machine.ts"],
+  "include": ["src/broadcast-message.do/room-machine.ts", "src/broadcast-message.do/app/uid-query.ts"],
   "exclude": ["**/*.test.ts"],
   "runner": "vitest",
   "vitestConfig": "vitest.unit.config.ts",

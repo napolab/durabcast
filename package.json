@@ -83,9 +83,5 @@
   "peerDependencies": {
     "hono": ">=4.3.0"
   },
-  "dependencies": {
-    "@hono/zod-validator": "^0.4.1",
-    "zod": "^3.23.8"
-  },
   "packageManager": "pnpm@10.15.1"
 }

@@ -3,6 +3,7 @@
  * cf: https://leaysgur.github.io/posts/2023/04/19/150218/
  **/
 
+import { hc } from 'hono/client';
 import { createApp } from '.';
 
 const mockService = {
@@ -49,6 +50,39 @@ describe('Room Creation API', () => {
     });
 
     expect(response.status).toBe(400);
+  });
+
+  it('returns 400 when uid query parameter is repeated', async () => {
+    const response = await app.request('http://localhost/rooms/testRoom?uid=a&uid=b', {
+      headers: {
+        Upgrade: 'websocket',
+      },
+    });
+
+    expect(response.status).toBe(400);
+    expect(mockService.createRoom).not.toHaveBeenCalled();
+  });
+
+  it('passes the roomId path parameter and the uid through unchanged', async () => {
+    const mockWebSocket = new WebSocket('ws://example.com');
+    mockService.createRoom.mockResolvedValue(mockWebSocket);
+
+    const response = await app.request('http://localhost/rooms/room%201?uid=user%201', {
+      headers: {
+        Upgrade: 'websocket',
+      },
+    });
+
+    expect(response.status).toBe(101);
+    expect(mockService.createRoom).toHaveBeenCalledWith('room 1', 'user 1');
+  });
+
+  it('keeps the typed client input of the room route', () => {
+    const client = hc<ReturnType<typeof createApp>>('http://localhost/');
+
+    expectTypeOf(client.rooms[':roomId'].$get)
+      .parameter(0)
+      .toEqualTypeOf<{ query: { uid: string } } & { param: { roomId: string } }>();
   });
 
   it('handles service error correctly', async () => {
