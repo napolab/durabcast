@@ -3,9 +3,12 @@ import {
   type CloseCause,
   type Conn,
   type Delivery,
+  IdempotencyKeyConflictError,
   IdempotencyKeyTooLongError,
+  type KeyEntry,
   MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_RECENT_KEYS,
+  MESSAGE_DIGEST_LENGTH,
   type RecentKeys,
   type Room,
   type RoomConfig,
@@ -17,6 +20,7 @@ import {
   checkIdempotencyKey,
   closeFrame,
   createRoomMachine,
+  isIdempotencyKeyConflict,
   isStale,
   lastSeenOf,
   rebuild,
@@ -42,8 +46,23 @@ const armed = (at: number): Alarm => ({ kind: 'armed', at });
 
 // idempotency keys (automatic retries): unknown unless a keyed broadcast read them
 const KEYS_UNKNOWN: RecentKeys = { kind: 'unknown' };
-const stored = (...keys: string[]): RecentKeys => ({ kind: 'stored', keys });
-const unsaved = (...keys: string[]): RecentKeys => ({ kind: 'unsaved', keys });
+// the digest of the message 'x' (the driver computes it; any string stands in here), and
+// of another message
+const DX = 'dx';
+const DY = 'dy';
+// an entry: a key remembered with the digest of the message it published ('x' by default)
+const e = (key: string, digest = DX): KeyEntry => ({ key, digest });
+const entries = (...keys: string[]): KeyEntry[] => keys.map((key) => e(key));
+// a plain key, as stored before digests (the message is unknown)
+const legacy = (key: string): { readonly legacy: string } => ({ legacy: key });
+type Arg = string | KeyEntry | { readonly legacy: string };
+// helper arguments: a string is a key with digest DX; e() an entry as is; legacy() a plain key
+const entryOf = (key: Arg): KeyEntry => {
+  if (typeof key === 'string') return e(key);
+  return 'legacy' in key ? key.legacy : key;
+};
+const stored = (...keys: Arg[]): RecentKeys => ({ kind: 'stored', entries: keys.map(entryOf) });
+const unsaved = (...keys: Arg[]): RecentKeys => ({ kind: 'unsaved', entries: keys.map(entryOf) });
 // k0 … k255: a full window
 const FULL = Array.from({ length: 256 }, (_, i) => `k${i}`);
 
@@ -76,11 +95,17 @@ const FAULT: CloseCause = { kind: 'fault' };
 const peer = (code: number, reason: string): CloseCause => ({ kind: 'peer', code, reason });
 const to = (socket: S, data: string): Delivery<S> => ({ socket, data });
 
-const idle = (alarm: Alarm = NONE, now = 100, recent: RecentKeys = KEYS_UNKNOWN): Room<S> => ({
+const idle = (
+  alarm: Alarm = NONE,
+  now = 100,
+  recent: RecentKeys = KEYS_UNKNOWN,
+  refusals: readonly string[] = [],
+): Room<S> => ({
   kind: 'idle',
   now,
   alarm,
   recent,
+  refusals,
 });
 const live = (
   conns: readonly [Conn<S>, ...Conn<S>[]],
@@ -88,11 +113,13 @@ const live = (
   alarm: Alarm = NONE,
   now = 100,
   recent: RecentKeys = KEYS_UNKNOWN,
+  refusals: readonly string[] = [],
 ): Room<S> => ({
   kind: 'live',
   now,
   alarm,
   recent,
+  refusals,
   conns,
   outbox,
 });
@@ -100,6 +127,8 @@ const live = (
 // Runs every effect to its completion event, as the driver does when nothing throws.
 const complete = (effect: RoomEffect<S>): RoomEvent<S> => {
   switch (effect.kind) {
+    case 'refuse':
+      return { kind: 'refused', key: effect.key };
     case 'remember':
       return { kind: 'remembered' };
     case 'close':
@@ -760,25 +789,25 @@ const rows: Row[] = [
   {
     name: 'idle + publishedOnce, keys unknown → same (the driver always reads them first)',
     from: idle(),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: 'same',
   },
   {
     name: 'idle + publishedOnce, new key → the key is remembered (unsaved), nothing to deliver',
     from: idle(armed(3), 100, stored('a')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: idle(armed(3), 100, unsaved('a', 'k')),
   },
   {
-    name: 'idle + publishedOnce, stored key → same',
+    name: 'idle + publishedOnce, stored key, same message → same (a duplicate)',
     from: idle(NONE, 100, stored('a', 'k')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: 'same',
   },
   {
     name: 'idle + publishedOnce, unsaved key → same',
     from: idle(NONE, 100, unsaved('k')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: 'same',
   },
   {
@@ -797,13 +826,13 @@ const rows: Row[] = [
   {
     name: 'live + publishedOnce, keys unknown → same',
     from: live([open('a')]),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: 'same',
   },
   {
     name: 'live + publishedOnce, new key → remembered (unsaved) and delivered like published',
     from: live([open('a'), stale('b'), open('c')], [to('a', 'old')], armed(2), 100, stored('z')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: live(
       [open('a'), stale('b'), open('c')],
       [to('a', 'old'), to('a', 'x'), to('c', 'x')],
@@ -815,52 +844,205 @@ const rows: Row[] = [
   {
     name: 'live + publishedOnce, new key appended to unsaved keys, with uid and excludes',
     from: live([open('a'), open('b'), open('c')], [], NONE, 100, unsaved('z')),
-    event: { kind: 'publishedOnce', data: 'x', target: { uid: ['ua', 'ub'], excludes: ['a'] }, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: { uid: ['ua', 'ub'], excludes: ['a'] }, key: 'k', digest: DX },
     expected: live([open('a'), open('b'), open('c')], [to('b', 'x')], NONE, 100, unsaved('z', 'k')),
   },
   {
-    name: 'live + publishedOnce, stored key → same: nothing delivered',
+    name: 'live + publishedOnce, stored key, same message → same: nothing delivered',
     from: live([open('a'), open('b')], [], NONE, 100, stored('k', 'z')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: 'same',
   },
   {
     name: 'live + publishedOnce, unsaved key → same',
     from: live([open('a')], [to('a', 'x')], NONE, 100, unsaved('k')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: 'same',
   },
   {
     name: 'lazy + publishedOnce, new key → stale conns swept before the delivery',
     config: lazyConfig,
     from: live([open('a', 0), open('b', 41)], [to('a', 'old')], NONE, 100, stored()),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: live([stale('a', 0), open('b', 41)], [to('b', 'x')], NONE, 100, unsaved('k')),
   },
   {
     name: 'lazy + publishedOnce, seen key → same: a duplicate does not even sweep',
     config: lazyConfig,
     from: live([open('a', 0), open('b', 41)], [], NONE, 100, stored('k')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
     expected: 'same',
   },
   {
     name: 'publishedOnce with MAX_RECENT_KEYS - 1 keys stored → all kept, the new one last',
     from: idle(NONE, 100, stored(...FULL.slice(1))),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'new' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'new', digest: DX },
     expected: idle(NONE, 100, unsaved(...FULL.slice(1), 'new')),
   },
   {
     name: 'publishedOnce with MAX_RECENT_KEYS keys stored → the oldest is evicted',
     from: idle(NONE, 100, stored(...FULL)),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'new' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'new', digest: DX },
     expected: idle(NONE, 100, unsaved(...FULL.slice(1), 'new')),
   },
   {
     name: 'publishedOnce, an evicted key is new again',
     from: idle(NONE, 100, stored(...FULL.slice(1), 'new')),
-    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k0' },
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k0', digest: DX },
     expected: idle(NONE, 100, unsaved(...FULL.slice(2), 'new', 'k0')),
+  },
+  // ---- key conflicts: the same key with another message (or a legacy plain key) is refused
+  {
+    name: 'idle + publishedOnce, stored key, another message → refused, the keys unchanged',
+    from: idle(armed(3), 100, stored('a', 'k')),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: idle(armed(3), 100, stored('a', 'k'), ['k']),
+  },
+  {
+    name: 'idle + publishedOnce, unsaved key, another message → refused, still unsaved',
+    from: idle(NONE, 100, unsaved('k')),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: idle(NONE, 100, unsaved('k'), ['k']),
+  },
+  {
+    name: 'idle + publishedOnce, a legacy plain key → refused (its message is unknown)',
+    from: idle(NONE, 100, stored(legacy('k'), 'a')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
+    expected: idle(NONE, 100, stored(legacy('k'), 'a'), ['k']),
+  },
+  {
+    name: 'idle + publishedOnce, another refusal pending → appended after it',
+    from: idle(NONE, 100, stored('k', 'j'), ['j']),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: idle(NONE, 100, stored('k', 'j'), ['j', 'k']),
+  },
+  {
+    name: 'idle + publishedOnce, a new key with a stored message → remembered (only the key dedups)',
+    from: idle(NONE, 100, stored('k')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'j', digest: DX },
+    expected: idle(NONE, 100, unsaved('k', 'j')),
+  },
+  {
+    name: 'idle + publishedOnce, a new key next to a legacy one → remembered with its digest',
+    from: idle(NONE, 100, stored(legacy('a'))),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: idle(NONE, 100, unsaved(legacy('a'), e('k', DY))),
+  },
+  {
+    name: 'idle + refused → the refusal is gone',
+    from: idle(NONE, 100, stored('k'), ['k']),
+    event: { kind: 'refused', key: 'k' },
+    expected: idle(NONE, 100, stored('k')),
+  },
+  {
+    name: 'idle + refused, the same key refused twice → only the first is gone',
+    from: idle(NONE, 100, stored('k', 'j'), ['k', 'j', 'k']),
+    event: { kind: 'refused', key: 'k' },
+    expected: idle(NONE, 100, stored('k', 'j'), ['j', 'k']),
+  },
+  {
+    name: 'idle + refused, not pending → same',
+    from: idle(NONE, 100, stored('k'), ['j']),
+    event: { kind: 'refused', key: 'k' },
+    expected: 'same',
+  },
+  {
+    name: 'live + publishedOnce, keys unknown, another message → same (never refused unread)',
+    from: live([open('a')]),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: 'same',
+  },
+  {
+    name: 'live + publishedOnce, stored key, another message → refused: nothing delivered or written',
+    from: live([open('a'), open('b')], [to('a', 'old')], armed(2), 100, stored('k', 'z')),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: live([open('a'), open('b')], [to('a', 'old')], armed(2), 100, stored('k', 'z'), ['k']),
+  },
+  {
+    name: 'live + publishedOnce, unsaved key with a digest, another message → refused',
+    from: live([open('a')], [to('a', 'x')], NONE, 100, unsaved(e('k', DY))),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
+    expected: live([open('a')], [to('a', 'x')], NONE, 100, unsaved(e('k', DY)), ['k']),
+  },
+  {
+    name: 'live + publishedOnce, a legacy plain key → refused',
+    from: live([open('a')], [], NONE, 100, stored('z', legacy('k'))),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX },
+    expected: live([open('a')], [], NONE, 100, stored('z', legacy('k')), ['k']),
+  },
+  {
+    name: 'live + publishedOnce, another refusal pending → appended after it',
+    from: live([open('a')], [], NONE, 100, stored('k'), ['j']),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: live([open('a')], [], NONE, 100, stored('k'), ['j', 'k']),
+  },
+  {
+    name: 'lazy + publishedOnce, a conflict → refused, no sweep',
+    config: lazyConfig,
+    from: live([open('a', 0), open('b', 41)], [], NONE, 100, stored('k')),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'k', digest: DY },
+    expected: live([open('a', 0), open('b', 41)], [], NONE, 100, stored('k'), ['k']),
+  },
+  {
+    name: 'live + publishedOnce, a new key with a stored message → delivered',
+    from: live([open('a')], [], NONE, 100, stored('k')),
+    event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'j', digest: DX },
+    expected: live([open('a')], [to('a', 'x')], NONE, 100, unsaved('k', 'j')),
+  },
+  {
+    name: 'live + publishedOnce, a new key keeps a pending refusal',
+    from: live([open('a')], [], NONE, 100, stored('k'), ['k']),
+    event: { kind: 'publishedOnce', data: 'y', target: everyone, key: 'j', digest: DY },
+    expected: live([open('a')], [to('a', 'y')], NONE, 100, unsaved('k', e('j', DY)), ['k']),
+  },
+  {
+    name: 'live + refused → the refusal is gone, the rest kept',
+    from: live([open('a')], [to('a', 'x')], armed(2), 100, unsaved('k'), ['k']),
+    event: { kind: 'refused', key: 'k' },
+    expected: live([open('a')], [to('a', 'x')], armed(2), 100, unsaved('k')),
+  },
+  {
+    name: 'live + refused, the same key refused twice → only the first is gone',
+    from: live([open('a')], [], NONE, 100, stored('k'), ['k', 'k']),
+    event: { kind: 'refused', key: 'k' },
+    expected: live([open('a')], [], NONE, 100, stored('k'), ['k']),
+  },
+  {
+    name: 'live + refused, not pending → same',
+    from: live([open('a')], [], NONE, 100, stored('k')),
+    event: { kind: 'refused', key: 'k' },
+    expected: 'same',
+  },
+  // every other edge keeps the refusals
+  {
+    name: 'refusals kept: idle + connected',
+    from: idle(NONE, 100, stored('k'), ['k']),
+    event: { kind: 'connected', socket: 'a', uid: 'ua' },
+    expected: live([greeting('a', 100, 'ua')], [], NONE, 100, stored('k'), ['k']),
+  },
+  {
+    name: 'refusals kept: idle + errored (upserted)',
+    from: idle(NONE, 100, stored('k'), ['k']),
+    event: { kind: 'errored', socket: 'a' },
+    expected: live([closing('a', FAULT, 100, '')], [], NONE, 100, stored('k'), ['k']),
+  },
+  {
+    name: 'refusals kept: live + closeDone of the last conn → idle',
+    from: live([closing('a', FAULT)], [], armed(1), 100, stored('k'), ['k']),
+    event: { kind: 'closeDone', socket: 'a' },
+    expected: idle(armed(1), 100, stored('k'), ['k']),
+  },
+  {
+    name: 'refusals kept: live + remembered',
+    from: live([open('a')], [], NONE, 100, unsaved('j'), ['k']),
+    event: { kind: 'remembered' },
+    expected: live([open('a')], [], NONE, 100, stored('j'), ['k']),
+  },
+  {
+    name: 'refusals kept: live + sendFailed',
+    from: live([open('a'), open('b')], [to('a', 'x')], NONE, 100, stored('k'), ['k']),
+    event: { kind: 'sendFailed', socket: 'a' },
+    expected: live([closing('a', FAULT), open('b')], [], NONE, 100, stored('k'), ['k']),
   },
   {
     name: 'live + remembered, unsaved → stored, conns and outbox kept',
@@ -962,14 +1144,41 @@ describe('fx', () => {
     {
       name: 'idle, unsaved keys → remember them',
       room: idle(NONE, 100, unsaved('a', 'k')),
-      expected: [{ kind: 'remember', keys: ['a', 'k'] }],
+      expected: [{ kind: 'remember', entries: entries('a', 'k') }],
     },
     { name: 'idle, stored keys → nothing', room: idle(NONE, 100, stored('k')), expected: [] },
+    // a conflict is reported first: no I/O, the driver records it and rejects the call
+    {
+      name: 'idle, refusals → refuse each, in order, before remember',
+      room: idle(NONE, 100, unsaved('a'), ['k', 'j']),
+      expected: [
+        { kind: 'refuse', key: 'k' },
+        { kind: 'refuse', key: 'j' },
+        { kind: 'remember', entries: entries('a') },
+      ],
+    },
+    {
+      name: 'live, refusals → refuse first, then remember, closes, greets, sends, alarm',
+      room: live([greeting('a'), stale('b'), open('c')], [to('c', '1')], NONE, 100, unsaved('z'), ['k']),
+      expected: [
+        { kind: 'refuse', key: 'k' },
+        { kind: 'remember', entries: entries('z') },
+        { kind: 'close', socket: 'b', code: 1000, reason: 'idle timeout' },
+        { kind: 'greet', socket: 'a' },
+        { kind: 'send', socket: 'c', data: '1' },
+        { kind: 'setAlarm', at: 130 },
+      ],
+    },
+    {
+      name: 'live, a legacy entry is remembered as stored (a plain key)',
+      room: live([open('c')], [], armed(1), 100, unsaved(legacy('a'), 'k')),
+      expected: [{ kind: 'remember', entries: ['a', e('k')] }],
+    },
     {
       name: 'live, unsaved keys: remember first, so the sends wait for it (output gate)',
       room: live([greeting('a'), stale('b'), open('c')], [to('c', '1')], NONE, 100, unsaved('k')),
       expected: [
-        { kind: 'remember', keys: ['k'] },
+        { kind: 'remember', entries: entries('k') },
         { kind: 'close', socket: 'b', code: 1000, reason: 'idle timeout' },
         { kind: 'greet', socket: 'a' },
         { kind: 'send', socket: 'c', data: '1' },
@@ -1324,7 +1533,13 @@ describe('settle scales with the room', () => {
 // automatic retries: the runtime may run broadcast() again after a dropped connection. With an
 // idempotencyKey the second run is a no-op; without one it delivers again (at-least-once).
 describe('idempotency of a keyed broadcast', () => {
-  const once = (key: string): RoomEvent<S> => ({ kind: 'publishedOnce', data: 'x', target: everyone, key });
+  const once = (key: string, digest = DX): RoomEvent<S> => ({
+    kind: 'publishedOnce',
+    data: 'x',
+    target: everyone,
+    key,
+    digest,
+  });
   const rooms: { name: string; config?: RoomConfig; room: Room<S> }[] = [
     { name: 'idle, no keys', room: idle(NONE, 100, stored()) },
     { name: 'live, other keys', room: live([open('a'), open('b')], [], armed(1), 100, stored('z')) },
@@ -1373,9 +1588,48 @@ describe('idempotency of a keyed broadcast', () => {
       complete,
     );
     expect(machine.fx(machine.transition(room, once('j')))).toEqual([
-      { kind: 'remember', keys: ['k', 'j'] },
+      { kind: 'remember', entries: entries('k', 'j') },
       { kind: 'send', socket: 'a', data: 'x' },
     ]);
+  });
+
+  // the reported finding: a key claimed first (by an untrusted caller, say) with other content
+  // must not suppress a later broadcast silently. It is refused: reported, nothing delivered,
+  // nothing written, so the first claim stays as it was and the caller learns of the conflict.
+  it.each(rooms)(
+    'the same key with another message after settling is refused, then settles back: $name',
+    ({ config = alarmConfig, room }) => {
+      const machine = createRoomMachine<S>(config);
+      const settled = settle(machine.transition(room, once('k')), machine, complete);
+      const conflicting = machine.transition(settled, once('k', DY));
+      expect(machine.fx(conflicting)).toEqual([{ kind: 'refuse', key: 'k' }]);
+      const ran: RoomEffect<S>[] = [];
+      const after = settle(conflicting, machine, (effect) => {
+        ran.push(effect);
+        return complete(effect);
+      });
+      expect(ran).toEqual([{ kind: 'refuse', key: 'k' }]);
+      expect(after).toEqual(settled);
+    },
+  );
+
+  it('a retry of the conflicting message is refused again (the first claim is kept)', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const settled = settle(
+      machine.transition(live([open('a')], [], armed(1), 100, stored()), once('k')),
+      machine,
+      complete,
+    );
+    const once1 = settle(machine.transition(settled, once('k', DY)), machine, complete);
+    expect(machine.fx(machine.transition(once1, once('k', DY)))).toEqual([{ kind: 'refuse', key: 'k' }]);
+    expect(machine.transition(once1, once('k'))).toBe(once1);
+  });
+
+  it('a legacy plain key (stored before digests) is refused on a rebuilt room', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const sockets = [{ socket: 'a', open: true, uid: 'ua', connectedAt: 90, autoResponseAt: null }];
+    const rebuilt = rebuild<S>({ now: 100, alarm: armed(1), recent: stored(legacy('k')), sockets });
+    expect(machine.fx(machine.transition(rebuilt, once('k')))).toEqual([{ kind: 'refuse', key: 'k' }]);
   });
 
   // negative control: without a key a retried broadcast delivers again
@@ -1398,7 +1652,7 @@ describe('idempotency of a keyed broadcast', () => {
       },
     );
     expect(ran).toEqual([
-      { kind: 'remember', keys: ['z', 'k'] },
+      { kind: 'remember', entries: entries('z', 'k') },
       { kind: 'send', socket: 'a', data: 'x' },
     ]);
     expect(settled).toEqual(live([open('a')], [], armed(1), 100, stored('z', 'k')));
@@ -1409,13 +1663,16 @@ describe('idempotency of a keyed broadcast', () => {
   });
 });
 
-// The keys are put as one ctx.storage value, limited to 128 KiB on a KV-backed object. A
-// string is stored at up to 2 bytes per UTF-16 code unit, so MAX_RECENT_KEYS keys of at most
-// MAX_IDEMPOTENCY_KEY_LENGTH units stay within 64 KiB. Longer keys are refused before any I/O.
+// The entries are put as one ctx.storage value, limited to 128 KiB on a KV-backed object. A
+// key is stored at up to 2 bytes per UTF-16 code unit and its digest (64 hex characters) at 1
+// byte each; with a generous 32 bytes per entry for the object and its two property names,
+// MAX_RECENT_KEYS entries stay within 88 KiB. Longer keys are refused before any I/O.
 describe('idempotency key length', () => {
   it('caps a key at 128 UTF-16 code units, which keeps the stored list under 128 KiB', () => {
     expect(MAX_IDEMPOTENCY_KEY_LENGTH).toBe(128);
-    expect(MAX_RECENT_KEYS * MAX_IDEMPOTENCY_KEY_LENGTH * 2).toBeLessThanOrEqual(128 * 1024);
+    expect(MESSAGE_DIGEST_LENGTH).toBe(64);
+    const entryBytes = MAX_IDEMPOTENCY_KEY_LENGTH * 2 + MESSAGE_DIGEST_LENGTH + 32;
+    expect(MAX_RECENT_KEYS * entryBytes).toBeLessThanOrEqual(88 * 1024);
   });
 
   it.each([
@@ -1441,6 +1698,37 @@ describe('idempotency key length', () => {
     );
   });
 
+  it('names the conflict error, which carries the key', () => {
+    const error = new IdempotencyKeyConflictError('k');
+    expect(error).toBeInstanceOf(Error);
+    expect(error.name).toBe('IdempotencyKeyConflictError');
+    expect(error.key).toBe('k');
+    expect(error.message).toBe(
+      'idempotencyKey conflict: the key was already used for a different message, which was not delivered',
+    );
+  });
+
+  // over RPC the error arrives as a plain Error whose message starts with the class name
+  it.each<{ name: string; error: unknown; expected: boolean }>([
+    { name: 'the error itself (in the object)', error: new IdempotencyKeyConflictError('k'), expected: true },
+    {
+      name: 'as it arrives over RPC',
+      error: new Error(`IdempotencyKeyConflictError: ${new IdempotencyKeyConflictError('k').message}`),
+      expected: true,
+    },
+    { name: 'another Error', error: new Error('boom'), expected: false },
+    {
+      name: 'the name elsewhere in the message',
+      error: new Error('not an IdempotencyKeyConflictError: x'),
+      expected: false,
+    },
+    { name: 'a too-long key', error: new IdempotencyKeyTooLongError(129), expected: false },
+    { name: 'a string, not an Error', error: 'IdempotencyKeyConflictError: x', expected: false },
+    { name: 'undefined', error: undefined, expected: false },
+  ])('isIdempotencyKeyConflict: $name → $expected', ({ error, expected }) => {
+    expect(isIdempotencyKeyConflict(error)).toBe(expected);
+  });
+
   it('names the error', () => {
     const error = new IdempotencyKeyTooLongError(129);
     expect(error.name).toBe('IdempotencyKeyTooLongError');
@@ -1464,13 +1752,14 @@ describe('settle in rounds', () => {
     { event: { kind: 'greeted', socket: 'a' }, expected: true },
     { event: { kind: 'closeDone', socket: 'a' }, expected: true },
     { event: { kind: 'remembered' }, expected: true },
+    { event: { kind: 'refused', key: 'k' }, expected: true },
     { event: { kind: 'alarmSet', at: 1 }, expected: true },
     { event: { kind: 'sendFailed', socket: 'a' }, expected: false },
     { event: { kind: 'greetFailed', socket: 'a' }, expected: false },
     // not completions: an effect never yields them, so settle ends the round to be safe
     { event: { kind: 'connected', socket: 'a', uid: 'ua' }, expected: false },
     { event: { kind: 'published', data: 'x', target: everyone }, expected: false },
-    { event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' }, expected: false },
+    { event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k', digest: DX }, expected: false },
     { event: { kind: 'clientMessage', socket: 'a', data: 'x' }, expected: false },
     { event: { kind: 'peerClosed', socket: 'a', code: 1000, reason: '' }, expected: false },
     { event: { kind: 'errored', socket: 'a' }, expected: false },

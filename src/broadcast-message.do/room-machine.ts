@@ -13,9 +13,13 @@ export const DEFAULT_TIMEOUT = 60 * 1000;
 // delivered once while its key is among them
 export const MAX_RECENT_KEYS = 256;
 // the longest idempotency key broadcast accepts, in UTF-16 code units. The recent keys are put
-// as one ctx.storage value (128 KiB at most on a key-value-backed object), and a string takes
-// at most 2 bytes per unit there: MAX_RECENT_KEYS keys of this length stay within 64 KiB.
+// as one ctx.storage value (128 KiB at most on a key-value-backed object), each with the
+// digest of its message: a key takes at most 2 bytes per unit there, a digest 1 byte per hex
+// digit, so MAX_RECENT_KEYS entries of this length stay within 88 KiB (with 32 bytes of
+// object overhead each).
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+// the length of a message digest (./message-digest.ts): SHA-256 in lowercase hex
+export const MESSAGE_DIGEST_LENGTH = 64;
 
 export class IdempotencyKeyTooLongError extends TypeError {
   constructor(readonly length: number) {
@@ -23,6 +27,22 @@ export class IdempotencyKeyTooLongError extends TypeError {
     this.name = 'IdempotencyKeyTooLongError';
   }
 }
+
+// A keyed broadcast whose key the room remembers with a different message (or with an
+// unknown one: a plain key stored by an earlier version). Nothing was delivered; the call
+// rejects with this, so that a key claimed first never drops a later message silently.
+export class IdempotencyKeyConflictError extends Error {
+  constructor(readonly key: string) {
+    super('idempotencyKey conflict: the key was already used for a different message, which was not delivered');
+    this.name = 'IdempotencyKeyConflictError';
+  }
+}
+
+// True for an IdempotencyKeyConflictError, in the object or as it arrives over RPC (a plain
+// Error whose message starts with the class name: RPC does not keep custom error classes).
+export const isIdempotencyKeyConflict = (error: unknown): boolean =>
+  error instanceof IdempotencyKeyConflictError ||
+  (error instanceof Error && error.message.startsWith('IdempotencyKeyConflictError: '));
 
 // broadcast's entry check, before any I/O: a longer key would let the stored list outgrow the
 // storage value limit, and the put (not awaited) would then fail with only a log line.
@@ -68,22 +88,36 @@ export type Alarm =
   | { readonly kind: 'armed'; readonly at: number }
   | { readonly kind: 'unknown' };
 
+// A remembered idempotency key with the digest of the message it published. A plain string
+// is a key stored by an earlier version (before digests): its message is unknown. This is
+// also the storage format, so a list written by an earlier version is read as it is.
+export type KeyEntry = string | { readonly key: string; readonly digest: string };
+
 // The recently processed idempotency keys (broadcast's idempotencyKey), oldest first, at most
 // MAX_RECENT_KEYS. They live in ctx.storage, so they survive hibernation and a new instance.
 // unknown: the handler did not read them (only a keyed broadcast awaits the storage read);
 // unsaved: a key was added and the `remember` effect (a put of the whole list) is pending.
 export type RecentKeys =
   | { readonly kind: 'unknown' }
-  | { readonly kind: 'stored'; readonly keys: readonly string[] }
-  | { readonly kind: 'unsaved'; readonly keys: readonly string[] };
+  | { readonly kind: 'stored'; readonly entries: readonly KeyEntry[] }
+  | { readonly kind: 'unsaved'; readonly entries: readonly KeyEntry[] };
 
+// refusals: the keys of keyed broadcasts that conflicted, oldest first; fx reports each to its
+// caller (`refuse`), and `refused` removes it
 export type Room<S> =
-  | { readonly kind: 'idle'; readonly now: number; readonly alarm: Alarm; readonly recent: RecentKeys }
+  | {
+      readonly kind: 'idle';
+      readonly now: number;
+      readonly alarm: Alarm;
+      readonly recent: RecentKeys;
+      readonly refusals: readonly string[];
+    }
   | {
       readonly kind: 'live';
       readonly now: number;
       readonly alarm: Alarm;
       readonly recent: RecentKeys;
+      readonly refusals: readonly string[];
       readonly conns: readonly [Conn<S>, ...Conn<S>[]];
       readonly outbox: readonly Delivery<S>[];
     };
@@ -97,9 +131,17 @@ export type RoomEvent<S> =
   | { readonly kind: 'greeted'; readonly socket: S }
   | { readonly kind: 'greetFailed'; readonly socket: S } // a sync throw, or a later rejection
   | { readonly kind: 'published'; readonly data: Data; readonly target: Target<S> }
-  // broadcast(message, { idempotencyKey }): published unless the key is among the recent keys
-  | { readonly kind: 'publishedOnce'; readonly data: Data; readonly target: Target<S>; readonly key: string }
+  // broadcast(message, { idempotencyKey }): published unless the key is among the recent keys;
+  // `digest` is the message's (./message-digest.ts), computed by the driver
+  | {
+      readonly kind: 'publishedOnce';
+      readonly data: Data;
+      readonly target: Target<S>;
+      readonly key: string;
+      readonly digest: string;
+    }
   | { readonly kind: 'remembered' }
+  | { readonly kind: 'refused'; readonly key: string }
   | { readonly kind: 'clientMessage'; readonly socket: S; readonly data: Data }
   | { readonly kind: 'sent'; readonly socket: S }
   | { readonly kind: 'sendFailed'; readonly socket: S }
@@ -110,7 +152,8 @@ export type RoomEvent<S> =
   | { readonly kind: 'alarmSet'; readonly at: number };
 
 export type RoomEffect<S> =
-  | { readonly kind: 'remember'; readonly keys: readonly string[] } // ctx.storage.put
+  | { readonly kind: 'refuse'; readonly key: string } // reject the keyed broadcast's call
+  | { readonly kind: 'remember'; readonly entries: readonly KeyEntry[] } // ctx.storage.put
   | { readonly kind: 'close'; readonly socket: S; readonly code: number; readonly reason: string }
   | { readonly kind: 'greet'; readonly socket: S } // call onConnect (#26)
   | { readonly kind: 'send'; readonly socket: S; readonly data: Data }
@@ -186,27 +229,59 @@ export const closeFrame = (cause: CloseCause): { readonly code: number; readonly
   }
 };
 
-type Base = { readonly now: number; readonly alarm: Alarm; readonly recent: RecentKeys };
-
-const roomOf = <S>(base: Base, conns: readonly Conn<S>[], outbox: readonly Delivery<S>[]): Room<S> => {
-  const [first, ...rest] = conns;
-  if (first === undefined) return { kind: 'idle', now: base.now, alarm: base.alarm, recent: base.recent };
-  return { kind: 'live', now: base.now, alarm: base.alarm, recent: base.recent, conns: [first, ...rest], outbox };
+type Base = {
+  readonly now: number;
+  readonly alarm: Alarm;
+  readonly recent: RecentKeys;
+  readonly refusals: readonly string[];
 };
 
-// A key among the recent keys (or keys that were not read): the same object, so the caller
-// returns the same room. Otherwise the key is appended, the oldest evicted past MAX_RECENT_KEYS.
-const acceptKey = (recent: RecentKeys, key: string): RecentKeys =>
-  recent.kind === 'unknown' || recent.keys.includes(key)
-    ? recent
-    : { kind: 'unsaved', keys: [...recent.keys, key].slice(-MAX_RECENT_KEYS) };
+const roomOf = <S>(base: Base, conns: readonly Conn<S>[], outbox: readonly Delivery<S>[]): Room<S> => {
+  const { now, alarm, recent, refusals } = base;
+  const [first, ...rest] = conns;
+  if (first === undefined) return { kind: 'idle', now, alarm, recent, refusals };
+  return { kind: 'live', now, alarm, recent, refusals, conns: [first, ...rest], outbox };
+};
+
+const keyOf = (entry: KeyEntry): string => (typeof entry === 'string' ? entry : entry.key);
+
+// What a keyed broadcast is, against the recent keys:
+// unread  the keys were not read (the driver always reads them first): nothing happens;
+// fresh   the key is not among them: it is appended with the digest (the oldest evicted past
+//         MAX_RECENT_KEYS) and the message is published;
+// duplicate  the key with the same digest: a retry, nothing happens;
+// conflict   the key with another digest, or a plain key stored before digests (its message
+//         is unknown): refused, nothing delivered or written, so the first claim stays.
+type Verdict =
+  | { readonly kind: 'unread' }
+  | { readonly kind: 'fresh'; readonly recent: RecentKeys }
+  | { readonly kind: 'duplicate' }
+  | { readonly kind: 'conflict' };
+
+const judge = (recent: RecentKeys, key: string, digest: string): Verdict => {
+  if (recent.kind === 'unknown') return { kind: 'unread' };
+  const entry = recent.entries.find((candidate) => keyOf(candidate) === key);
+  if (entry === undefined) {
+    return {
+      kind: 'fresh',
+      recent: { kind: 'unsaved', entries: [...recent.entries, { key, digest }].slice(-MAX_RECENT_KEYS) },
+    };
+  }
+  return typeof entry !== 'string' && entry.digest === digest ? { kind: 'duplicate' } : { kind: 'conflict' };
+};
 
 const saved = (recent: RecentKeys): RecentKeys =>
-  recent.kind === 'unsaved' ? { kind: 'stored', keys: recent.keys } : recent;
+  recent.kind === 'unsaved' ? { kind: 'stored', entries: recent.entries } : recent;
+
+// `refused`: the first pending refusal of that key leaves (the same array if none is pending)
+const withoutRefusal = (refusals: readonly string[], key: string): readonly string[] => {
+  const index = refusals.indexOf(key);
+  return index === -1 ? refusals : [...refusals.slice(0, index), ...refusals.slice(index + 1)];
+};
 
 export const rebuild = <S>(snap: Snapshot<S>): Room<S> =>
   roomOf(
-    snap,
+    { ...snap, refusals: [] },
     snap.sockets
       .filter((socket) => socket.open)
       .map((socket) => ({
@@ -336,12 +411,28 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
       // an empty room has nobody to deliver to, but it still remembers the key, so that a
       // retry after someone connected delivers nothing either
       case 'publishedOnce': {
-        const recent = acceptKey(room.recent, event.key);
-        return recent === room.recent ? room : { ...room, recent };
+        const verdict = judge(room.recent, event.key, event.digest);
+        switch (verdict.kind) {
+          case 'fresh':
+            return { ...room, recent: verdict.recent };
+          case 'conflict':
+            return { ...room, refusals: [...room.refusals, event.key] };
+          case 'unread':
+          case 'duplicate':
+            return room;
+          default: {
+            const _exhaustive: never = verdict;
+            return _exhaustive;
+          }
+        }
       }
       case 'remembered': {
         const recent = saved(room.recent);
         return recent === room.recent ? room : { ...room, recent };
+      }
+      case 'refused': {
+        const refusals = withoutRefusal(room.refusals, event.key);
+        return refusals === room.refusals ? room : { ...room, refusals };
       }
       case 'peerClosed':
         return upsertClosing(room, [], [], event.socket, { kind: 'peer', code: event.code, reason: event.reason });
@@ -398,14 +489,31 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
           : room;
       case 'published':
         return publish(room, event.data, event.target);
-      // a key among the recent keys: the same room (no sweep, no delivery, no write)
+      // a duplicate: the same room (no sweep, no delivery, no write); a conflict: only the
+      // refusal is added (no sweep, no delivery, no write either)
       case 'publishedOnce': {
-        const recent = acceptKey(room.recent, event.key);
-        return recent === room.recent ? room : publish({ ...room, recent }, event.data, event.target);
+        const verdict = judge(room.recent, event.key, event.digest);
+        switch (verdict.kind) {
+          case 'fresh':
+            return publish({ ...room, recent: verdict.recent }, event.data, event.target);
+          case 'conflict':
+            return { ...room, refusals: [...room.refusals, event.key] };
+          case 'unread':
+          case 'duplicate':
+            return room;
+          default: {
+            const _exhaustive: never = verdict;
+            return _exhaustive;
+          }
+        }
       }
       case 'remembered': {
         const recent = saved(room.recent);
         return recent === room.recent ? room : { ...room, recent };
+      }
+      case 'refused': {
+        const refusals = withoutRefusal(room.refusals, event.key);
+        return refusals === room.refusals ? room : { ...room, refusals };
       }
       // #22: relay to every open conn, the sender included (as before); ignore drops the frame
       case 'clientMessage': {
@@ -478,16 +586,20 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
     runsOf(events).reduce(applyRun, room);
 
   const remembers = (recent: RecentKeys): RoomEffect<S>[] =>
-    recent.kind === 'unsaved' ? [{ kind: 'remember', keys: recent.keys }] : [];
+    recent.kind === 'unsaved' ? [{ kind: 'remember', entries: recent.entries }] : [];
+
+  // first of all: no I/O, the driver records each and rejects the call once the room settled
+  const refuses = (refusals: readonly string[]): RoomEffect<S>[] =>
+    refusals.map((key): RoomEffect<S> => ({ kind: 'refuse', key }));
 
   const fx = (room: Room<S>): readonly RoomEffect<S>[] => {
     switch (room.kind) {
       // An empty room never touches the alarm: it may be a subclass's own, and a sync handler
       // only knows it as 'unknown'. As on main, the next alarm() finds the room empty and does
       // not re-arm, so an empty room wakes at most once.
-      // (a keyed broadcast to an empty room still remembers its key)
+      // (a keyed broadcast to an empty room still remembers its key, or reports its conflict)
       case 'idle':
-        return remembers(room.recent);
+        return [...refuses(room.refusals), ...remembers(room.recent)];
       case 'live': {
         const closes = room.conns.flatMap((conn): RoomEffect<S>[] =>
           conn.phase.kind === 'closing'
@@ -506,7 +618,7 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
             : [];
         // remember first: the put is issued before the sends, so the output gate holds them
         // (and the RPC reply) until the key is durable
-        return [...remembers(room.recent), ...closes, ...greets, ...sends, ...alarms];
+        return [...refuses(room.refusals), ...remembers(room.recent), ...closes, ...greets, ...sends, ...alarms];
       }
       default: {
         const _exhaustive: never = room;
@@ -529,6 +641,7 @@ export const removesOnlyItsEffect = <S>(event: RoomEvent<S>): boolean => {
     case 'greeted':
     case 'closeDone':
     case 'remembered':
+    case 'refused':
     case 'alarmSet':
       return true;
     case 'sendFailed':
@@ -563,7 +676,8 @@ export class RoomDidNotSettleError extends Error {
 // effect, so a broadcast costs O(n) in the room's size, not O(n²). (Each failed send or greet
 // still costs one more fx.)
 //
-// Every completion event removes its own effect (`remembered` removes `remember`). It adds
+// Every completion event removes its own effect (`remembered` removes `remember`, `refused`
+// removes `refuse`). It adds
 // none, except that `sendFailed` swaps its `send` for one `close` of that socket (#24) and
 // `greetFailed` swaps its `greet` for one `close` (#26). So a room settles within
 // `2 * fx(room).length` effects run (see the "settles" table tests); the bound, sized to the

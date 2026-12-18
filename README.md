@@ -21,7 +21,7 @@
   - Broadcast messages to other connected clients.
   - Choose whether client frames are relayed (`clientMessages: 'relay'`, the default) or dropped (`'ignore'`).
   - Override `webSocketMessage` to customize message handling.
-  - `broadcast()` is marked `retryable()` for Durable Object automatic retries; pass an `idempotencyKey` to deliver a retried broadcast once.
+  - `broadcast()` is marked `retryable()` for Durable Object automatic retries; pass an `idempotencyKey` (chosen by your server, scoped to the caller) to deliver a retried broadcast once. The same key with a different message is rejected, never dropped silently.
 
 - **Connection Alive Check**
 
@@ -174,13 +174,17 @@ new_classes = ["BroadcastMessage"]
 
 The example validates input with `hono/validator`, so it needs no extra dependency. Any Hono validator (for example `@hono/zod-validator`) works the same way.
 
+The broadcast route never passes the client's `Idempotency-Key` header as the key: it derives the key on the server, scoped to the authenticated caller (see [Automatic Retries and Idempotent Broadcasts](#automatic-retries-and-idempotent-broadcasts-idempotencykey)). Replace `authenticate` with your own authentication; without a principal, each request gets its own key.
+
 ```ts
 import {
   BroadcastMessage,
   type BroadcastMessageAppType,
   MAX_IDEMPOTENCY_KEY_LENGTH,
+  isIdempotencyKeyConflict,
+  scopedIdempotencyKey,
 } from "durabcast";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { hc } from "hono/client";
 import { validator } from "hono/validator";
 import { upgrade } from "durabcast/helpers/upgrade";
@@ -190,6 +194,10 @@ type Env = {
     BROADCAST_MESSAGE: DurableObjectNamespace<BroadcastMessage>;
   };
 };
+
+// Who is calling, as YOUR authentication established it (a session's user id, the subject of a
+// JWT whose signature you verified, ...). Never a value the client merely asserts.
+const authenticate = async (c: Context<Env>): Promise<string | undefined> => undefined;
 
 const app = new Hono<Env>();
 
@@ -248,13 +256,28 @@ const route = app
         retry: { maxRetries: 3, timeoutMs: 5_000 },
       });
 
-      // One key per message: a retried call carries the same key and delivers nothing twice.
-      // broadcast() throws on a key longer than MAX_IDEMPOTENCY_KEY_LENGTH (128): check it first.
-      const idempotencyKey = c.req.header("Idempotency-Key") ?? crypto.randomUUID();
-      if (idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+      // Never the raw header as the key: one client could claim a key another will use. The key
+      // is derived here, scoped to the authenticated caller; without one, each request gets its
+      // own key. A runtime retry of the call reuses it either way.
+      const requestId = c.req.header("Idempotency-Key");
+      if (requestId !== undefined && requestId.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
         return c.text(`Idempotency-Key must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`, 400);
       }
-      await stub.broadcast(c.req.valid("json").message, { idempotencyKey });
+      const principal = await authenticate(c);
+      const idempotencyKey =
+        principal !== undefined && requestId !== undefined
+          ? await scopedIdempotencyKey(principal, requestId)
+          : crypto.randomUUID();
+
+      try {
+        await stub.broadcast(c.req.valid("json").message, { idempotencyKey });
+      } catch (error) {
+        // the caller reused its request id for another message: nothing was delivered
+        if (isIdempotencyKeyConflict(error)) {
+          return c.text("Idempotency-Key was already used for a different message", 409);
+        }
+        throw error;
+      }
       return c.json(null, 200);
     },
   );
@@ -585,7 +608,7 @@ Calls through a stub that you create from the namespace (`env.BROADCAST_MESSAGE.
 
 | Call | Delivery across runtime retries |
 | --- | --- |
-| `broadcast(message, { idempotencyKey })` | **Exactly once per key**: the room remembers its last 256 keys, and a key among them delivers nothing. |
+| `broadcast(message, { idempotencyKey })` | **Exactly once per key**: the room remembers its last 256 keys with a digest of their message; the same key with the same message delivers nothing. The same key with a **different** message delivers nothing and **rejects** (`IdempotencyKeyConflictError`). |
 | `broadcast(message)` | **At least once**: a retried call may deliver the message twice. |
 
 Create stubs with `getByName` and a `retry` option sized to the call, and give each message its own key, created before the call (a retry reuses the call's arguments, so it carries the same key):
@@ -599,11 +622,20 @@ await stub.broadcast(JSON.stringify(event), { idempotencyKey: event.id });
 
 Do not add your own retry loop around the call: it would multiply with the runtime's retries. If you do resend the same message yourself (for example from a queue consumer), reuse the same key.
 
+**Choose the key in trusted server code, scoped to the caller.** A key is a claim on a slot in the room: whoever uses it first decides which message it stands for. Never pass a value a client supplies (an `Idempotency-Key` header, a field of the body) as the key, or one client can claim a key another client will use. Derive it from who is calling, as your authentication established it, and the caller's own request id: `scopedIdempotencyKey(principal, requestId)` (exported) is SHA-256 of `JSON.stringify([principal, requestId])` as 64 hex characters, so two callers never share a key and the parts cannot run together (`a:b` + `c` vs `a` + `b:c`). Keys you generate yourself (`crypto.randomUUID()`, an event id from your own database) need no scoping. The [example Worker](#indexts) does this.
+
+**Conflicts.** The room stores each key with a SHA-256 digest of its message (a string and an `ArrayBuffer` with the same bytes are different messages; the target, `uid` / `excludes`, is not part of the digest). A broadcast whose key is among the last 256 keys:
+
+- with the **same** message is a duplicate (a retry): it delivers nothing and resolves;
+- with a **different** message is a conflict: it delivers nothing, stores nothing (the first claim stays), logs a warning and **rejects with `IdempotencyKeyConflictError`** (exported; `error.key` is the key). Over RPC the error arrives as a plain `Error` whose message starts with `IdempotencyKeyConflictError:`; use `isIdempotencyKeyConflict(error)` to recognise it in both cases. A conflict therefore never loses a message silently: the caller learns that it was not delivered (the example Worker answers `409`).
+
+**Upgrading.** Earlier versions stored plain keys without a digest. Their message is unknown, so a repeat of such a key cannot be shown to be a duplicate: it is treated as a conflict (rejected, nothing delivered), never dropped silently. A retry that spans the upgrade may therefore see one `IdempotencyKeyConflictError` for a message that was in fact delivered before the upgrade; the plain keys age out of the 256-key window as new keys arrive. Rolling back to an earlier version is safe but loses exactly-once for the keys written by this one (it does not recognise them and delivers again).
+
 - **Window.** Exactly-once holds while the key is among the room's last 256 keys. A key that has been pushed out by 256 newer ones is delivered again.
-- **Storage.** The keys are stored in `ctx.storage` under `"durabcast:recent-idempotency-keys"` (exported as `RECENT_KEYS_STORAGE_KEY`), all in one value, so they survive hibernation and eviction. Do not use that key yourself. A broadcast to an empty room still remembers its key, so a retry after someone connected delivers nothing either.
-- **Key length.** A key may be at most `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters (UTF-16 code units; a UUID is 36). `broadcast()` throws `IdempotencyKeyTooLongError`, a `TypeError`, synchronously for a longer key, before it delivers or stores anything (over RPC the call rejects). The limit keeps the 256 stored keys within 64 KiB, under the 128 KiB value limit of a key-value-backed Durable Object; without it the write would fail after the messages went out, and the key would silently not be remembered. Validate keys that come from outside (a request header, say) before the call, as the Worker above does.
+- **Storage.** The keys are stored in `ctx.storage` under `"durabcast:recent-idempotency-keys"` (exported as `RECENT_KEYS_STORAGE_KEY`), all in one value as `{ key, digest }` entries (a plain string is a key stored by an earlier version), so they survive hibernation and eviction. Do not use that key yourself. A broadcast to an empty room still remembers its key, so a retry after someone connected delivers nothing either.
+- **Key length.** A key may be at most `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters (UTF-16 code units; a UUID is 36). `broadcast()` throws `IdempotencyKeyTooLongError`, a `TypeError`, synchronously for a longer key, before it delivers or stores anything (over RPC the call rejects). The limit keeps the 256 stored keys with their 64-character digests within about 88 KiB, under the 128 KiB value limit of a key-value-backed Durable Object; without it the write would fail after the messages went out, and the key would silently not be remembered. Check the length of a client's request id before the call, as the Worker above does (`scopedIdempotencyKey` itself always returns 64 characters).
 - **Order.** The storage write is issued before the sends, so the output gate holds the messages (and the RPC reply) until the key is durable.
-- **Synchronous without a key.** `broadcast()` returns `void | Promise<void>`: without a key it delivers before it returns, as before; with a key it returns a promise, because it reads the keys first. Over RPC both are awaited the same way.
+- **Synchronous without a key.** `broadcast()` returns `void | Promise<void>`: without a key it delivers before it returns, as before; with a key it returns a promise, because it digests the message and reads the keys first. Over RPC both are awaited the same way.
 - **Arguments.** Retries need structured-cloneable arguments: `excludes` (a list of `WebSocket`s) cannot be sent over RPC, so use it only inside the object. Calls that pass a stub, a function, a `ReadableStream` or use promise pipelining are not retried.
 - **Inside the object, await each keyed broadcast.** Separate events (RPC calls, a retry racing its original) are safe: the storage read holds the input gate. But keyed broadcasts started in the same turn inside the object (`Promise.all([this.broadcast(a, { idempotencyKey }), …])`) all read the keys before any of them writes, so they are not deduplicated, and one can drop another's key.
 - **Stubs from the namespace only.** A stub received as an RPC argument or return value is not retried automatically.

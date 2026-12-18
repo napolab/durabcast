@@ -45,11 +45,17 @@ export type BroadcastOptions = {
   /** In-object calls only: a WebSocket cannot be sent over RPC (it is not structured-cloneable). */
   excludes?: WebSocket[];
   /**
-   * Makes the broadcast idempotent: a key among the room's last 256 keys delivers nothing, so a
-   * call the runtime retries (automatic retries) is delivered once. Use a fresh key (e.g.
-   * `crypto.randomUUID()`) per message and reuse it only for the same message. At most
-   * `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters: the keys are stored together in one
-   * ctx.storage value, and a longer key throws `IdempotencyKeyTooLongError` (a TypeError).
+   * Makes the broadcast idempotent: a key among the room's last 256 keys with the same message
+   * delivers nothing, so a call the runtime retries (automatic retries) is delivered once. The
+   * same key with a different message delivers nothing either and rejects with
+   * `IdempotencyKeyConflictError` (a conflict, never a silent drop).
+   *
+   * Choose the key in trusted server code and scope it to the caller (e.g. a hash of the
+   * authenticated principal and the caller's request id); never pass a raw client-supplied
+   * value, or one client can claim a key another will use. Use a fresh key per message and
+   * reuse it only for the same message. At most `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters:
+   * the keys are stored together in one ctx.storage value, and a longer key throws
+   * `IdempotencyKeyTooLongError` (a TypeError).
    */
   idempotencyKey?: string;
 };

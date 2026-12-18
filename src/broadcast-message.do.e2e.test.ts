@@ -3,14 +3,18 @@ import { vi } from 'vitest';
 import {
   BroadcastMessage,
   type BroadcastMessageOptions,
+  IdempotencyKeyConflictError,
   IdempotencyKeyTooLongError,
   MAX_IDEMPOTENCY_KEY_LENGTH,
   RECENT_KEYS_STORAGE_KEY,
   RoomDidNotSettleError,
   type WebSocketAttachment,
+  isIdempotencyKeyConflict,
 } from './broadcast-message.do';
 import type { InternalBroadcastMessage } from './broadcast-message.do/internal';
+import { messageDigest } from './broadcast-message.do/message-digest';
 import { type RoomEffect, type RoomEvent, closeFrame } from './broadcast-message.do/room-machine';
+import { createWorker } from './index';
 
 describe('BroadcastMessage Durable Object', () => {
   beforeEach(() => {
@@ -1352,7 +1356,10 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
       await instance.broadcast('b', { idempotencyKey: 'k2' });
       instance.broadcast('c');
 
-      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual(['k1', 'k2']);
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual([
+        { key: 'k1', digest: await messageDigest('a') },
+        { key: 'k2', digest: await messageDigest('b') },
+      ]);
       expect(RECENT_KEYS_STORAGE_KEY).toBe('durabcast:recent-idempotency-keys');
     });
   });
@@ -1362,10 +1369,10 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
 
     await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
       for (let i = 0; i <= 256; i++) await instance.broadcast('x', { idempotencyKey: `k${i}` });
-      const keys = await state.storage.get<string[]>(RECENT_KEYS_STORAGE_KEY);
+      const keys = await state.storage.get<{ key: string }[]>(RECENT_KEYS_STORAGE_KEY);
       expect(keys).toHaveLength(256);
-      expect(keys?.[0]).toBe('k1');
-      expect(keys?.at(-1)).toBe('k256');
+      expect(keys?.[0]?.key).toBe('k1');
+      expect(keys?.at(-1)?.key).toBe('k256');
 
       await instance.createRoom('room1', 'user1');
       const [server] = state.getWebSockets();
@@ -1397,7 +1404,128 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
       const longest = 'k'.repeat(MAX_IDEMPOTENCY_KEY_LENGTH);
       await instance.broadcast('y', { idempotencyKey: longest });
       expect(server.send).toHaveBeenCalledWith('y');
-      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual([longest]);
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual([
+        { key: longest, digest: await messageDigest('y') },
+      ]);
+    });
+  });
+
+  // the worst case of the size bound: 256 keys of 128 non-Latin1 units (2 bytes each) with
+  // their digests, about 88 KiB, under the 128 KiB value limit of a KV-backed object (which
+  // Miniflare does not enforce: this pins that the put and the read back succeed)
+  it('stores a full window of the longest multi-byte keys with their digests', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const keyOf = (i: number) => `${i}`.padStart(3, '0').concat('€'.repeat(MAX_IDEMPOTENCY_KEY_LENGTH - 3));
+      for (let i = 0; i < 256; i++) await instance.broadcast(`m${i}`, { idempotencyKey: keyOf(i) });
+
+      const entries = await state.storage.get<{ key: string; digest: string }[]>(RECENT_KEYS_STORAGE_KEY);
+      expect(entries).toHaveLength(256);
+      expect(entries?.every((entry) => entry.key.length === 128 && entry.digest.length === 64)).toBe(true);
+      expect(entries?.at(-1)).toEqual({ key: keyOf(255), digest: await messageDigest('m255') });
+    });
+  });
+
+  // The reported finding: a key claimed first (by an untrusted client that chose it, say)
+  // with other content must not suppress a later broadcast silently. The later call delivers
+  // nothing and rejects with IdempotencyKeyConflictError; the first claim stays as it was.
+  describe('the same key with a different message (a conflict)', () => {
+    it('rejects, delivers nothing, writes nothing and logs', async () => {
+      const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+        await instance.createRoom('room1', 'user1');
+        const [server] = state.getWebSockets();
+        vi.spyOn(server, 'send');
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await instance.broadcast('claimed', { idempotencyKey: 'k' });
+        const before = await state.storage.get(RECENT_KEYS_STORAGE_KEY);
+
+        await expect(instance.broadcast('legitimate', { idempotencyKey: 'k' })).rejects.toThrow(
+          IdempotencyKeyConflictError,
+        );
+
+        expect(server.send).toHaveBeenCalledTimes(1);
+        expect(server.send).toHaveBeenCalledWith('claimed');
+        expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual(before);
+        expect(warn).toHaveBeenCalledWith('durabcast: idempotencyKey conflict, nothing delivered', 'k');
+      });
+    });
+
+    it('the rejection carries the key; a retry of the first message is still a duplicate', async () => {
+      const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+        await instance.createRoom('room1', 'user1');
+        const [server] = state.getWebSockets();
+        vi.spyOn(server, 'send');
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await instance.broadcast('first', { idempotencyKey: 'k' });
+
+        const error = await Promise.resolve(instance.broadcast('second', { idempotencyKey: 'k' })).catch(
+          (caught: unknown) => caught,
+        );
+        expect(error).toBeInstanceOf(IdempotencyKeyConflictError);
+        expect((error as IdempotencyKeyConflictError).key).toBe('k');
+
+        await expect(instance.broadcast('first', { idempotencyKey: 'k' })).resolves.toBeUndefined();
+        await instance.broadcast('second', { idempotencyKey: 'j' });
+        expect(vi.mocked(server.send).mock.calls).toEqual([['first'], ['second']]);
+      });
+    });
+
+    it('the same bytes as text and as binary are different messages', async () => {
+      const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await instance.broadcast('abc', { idempotencyKey: 'k' });
+        const binary = new TextEncoder().encode('abc').buffer;
+
+        await expect(
+          (instance as unknown as BroadcastMessage).broadcast(binary, { idempotencyKey: 'k' }),
+        ).rejects.toThrow(IdempotencyKeyConflictError);
+      });
+    });
+
+    it('a conflict on an empty room rejects too', async () => {
+      const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await instance.broadcast('a', { idempotencyKey: 'k' });
+
+        await expect(instance.broadcast('b', { idempotencyKey: 'k' })).rejects.toThrow(IdempotencyKeyConflictError);
+      });
+    });
+  });
+
+  // Storage written before digests holds plain keys. Their message is unknown, so a repeat of
+  // such a key cannot be shown to be a duplicate: it is a conflict (rejected, nothing
+  // delivered), never a silent drop. The plain entries are kept as they are.
+  it('a plain key stored by an earlier version is a conflict; new keys are stored next to it', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await state.storage.put(RECENT_KEYS_STORAGE_KEY, ['old1', 'old2']);
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      await expect(instance.broadcast('hello', { idempotencyKey: 'old1' })).rejects.toThrow(
+        IdempotencyKeyConflictError,
+      );
+      expect(server.send).not.toHaveBeenCalled();
+
+      await instance.broadcast('hello', { idempotencyKey: 'new' });
+      expect(server.send).toHaveBeenCalledWith('hello');
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual([
+        'old1',
+        'old2',
+        { key: 'new', digest: await messageDigest('hello') },
+      ]);
     });
   });
 
@@ -1448,50 +1576,118 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
     client.close();
   });
 
-  it('the example Worker passes the Idempotency-Key header as the key', async () => {
-    const roomId = `worker-${crypto.randomUUID()}`;
+  const listen = async (roomId: string) => {
     const res = await SELF.fetch(`http://localhost/rooms/${roomId}?uid=user1`, { headers: { Upgrade: 'websocket' } });
     const client = res.webSocket;
     if (client === null) throw new Error('no websocket');
     client.accept();
     const received: unknown[] = [];
     client.addEventListener('message', (event) => received.push(event.data));
-    const post = (message: string, key: string) =>
-      SELF.fetch(`http://localhost/rooms/${roomId}/broadcast`, {
+    return { client, received };
+  };
+  const postTo =
+    (fetcher: (url: string, init: RequestInit) => Response | Promise<Response>, roomId: string) =>
+    (message: string, headers: Record<string, string> = {}) =>
+      fetcher(`http://localhost/rooms/${roomId}/broadcast`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+        headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ message }),
       });
 
-    expect((await post('once', 'k')).status).toBe(200);
-    expect((await post('once', 'k')).status).toBe(200);
-    expect((await post('next', 'j')).status).toBe(200);
+  // The reported finding: the example passed the client's Idempotency-Key header as the key,
+  // so one client could claim a key and suppress another's broadcast. The example has no
+  // authentication, so it has no principal to scope a client's id to, and ignores the header:
+  // every request gets its own key (a runtime retry of the call still reuses it).
+  it('the example Worker never uses a client-supplied Idempotency-Key as the key', async () => {
+    const roomId = `worker-${crypto.randomUUID()}`;
+    const { client, received } = await listen(roomId);
+    const post = postTo((url, init) => SELF.fetch(url, init), roomId);
 
-    await vi.waitFor(() => expect(received).toEqual(['once', 'next']));
+    expect((await post('claimed', { 'Idempotency-Key': 'k' })).status).toBe(200);
+    expect((await post('legitimate', { 'Idempotency-Key': 'k' })).status).toBe(200);
+    expect((await post('legitimate', { 'Idempotency-Key': 'k' })).status).toBe(200);
+
+    await vi.waitFor(() => expect(received).toEqual(['claimed', 'legitimate', 'legitimate']));
     client.close();
   });
 
   it('the example Worker answers 400 to an Idempotency-Key longer than 128 characters', async () => {
     const roomId = `worker-${crypto.randomUUID()}`;
-    const res = await SELF.fetch(`http://localhost/rooms/${roomId}?uid=user1`, { headers: { Upgrade: 'websocket' } });
-    const client = res.webSocket;
-    if (client === null) throw new Error('no websocket');
-    client.accept();
-    const received: unknown[] = [];
-    client.addEventListener('message', (event) => received.push(event.data));
-    const post = (message: string, key: string) =>
-      SELF.fetch(`http://localhost/rooms/${roomId}/broadcast`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
-        body: JSON.stringify({ message }),
-      });
+    const { client, received } = await listen(roomId);
+    const post = postTo((url, init) => SELF.fetch(url, init), roomId);
 
-    const refused = await post('long', 'k'.repeat(129));
+    const refused = await post('long', { 'Idempotency-Key': 'k'.repeat(129) });
     expect(refused.status).toBe(400);
     expect(await refused.text()).toBe('Idempotency-Key must be at most 128 characters');
-    expect((await post('longest', 'k'.repeat(128))).status).toBe(200);
+    expect((await post('longest', { 'Idempotency-Key': 'k'.repeat(128) })).status).toBe(200);
 
     await vi.waitFor(() => expect(received).toEqual(['longest']));
+    client.close();
+  });
+
+  // With authentication (here a stand-in that trusts a test header; a real one verifies a
+  // session or a token), the key is scopedIdempotencyKey(principal, Idempotency-Key): derived
+  // on the server, so a client can only ever collide with itself.
+  describe('the example Worker with an authenticated principal', () => {
+    const worker = createWorker((c) => c.req.header('X-Test-Principal'));
+    const fetchWorker = (url: string, init: RequestInit) => worker.request(url, init, env);
+
+    it('a repeated request id of the same caller and message is delivered once', async () => {
+      const roomId = `worker-${crypto.randomUUID()}`;
+      const { client, received } = await listen(roomId);
+      const post = postTo(fetchWorker, roomId);
+      const alice = { 'X-Test-Principal': 'alice', 'Idempotency-Key': 'r1' };
+
+      expect((await post('once', alice)).status).toBe(200);
+      expect((await post('once', alice)).status).toBe(200);
+      expect((await post('next', { ...alice, 'Idempotency-Key': 'r2' })).status).toBe(200);
+
+      await vi.waitFor(() => expect(received).toEqual(['once', 'next']));
+      client.close();
+    });
+
+    it("another caller's request id cannot suppress a broadcast", async () => {
+      const roomId = `worker-${crypto.randomUUID()}`;
+      const { client, received } = await listen(roomId);
+      const post = postTo(fetchWorker, roomId);
+
+      expect((await post('claimed', { 'X-Test-Principal': 'mallory', 'Idempotency-Key': 'r1' })).status).toBe(200);
+      expect((await post('legitimate', { 'X-Test-Principal': 'alice', 'Idempotency-Key': 'r1' })).status).toBe(200);
+
+      await vi.waitFor(() => expect(received).toEqual(['claimed', 'legitimate']));
+      client.close();
+    });
+
+    it('the same caller reusing a request id for another message gets 409', async () => {
+      const roomId = `worker-${crypto.randomUUID()}`;
+      const { client, received } = await listen(roomId);
+      const post = postTo(fetchWorker, roomId);
+      const alice = { 'X-Test-Principal': 'alice', 'Idempotency-Key': 'r1' };
+
+      expect((await post('first', alice)).status).toBe(200);
+      const conflict = await post('second', alice);
+      expect(conflict.status).toBe(409);
+      expect(await conflict.text()).toBe('Idempotency-Key was already used for a different message');
+      expect((await post('after', { ...alice, 'Idempotency-Key': 'r2' })).status).toBe(200);
+
+      await vi.waitFor(() => expect(received).toEqual(['first', 'after']));
+      client.close();
+    });
+  });
+
+  // Over RPC the conflict arrives as a plain Error; isIdempotencyKeyConflict recognizes it.
+  // (workerd also logs the rejection as an uncaught exception of the object; the run passes.)
+  it('over RPC, a conflict rejects with an error isIdempotencyKeyConflict recognizes', async () => {
+    const stub = env.BROADCAST_MESSAGE.getByName(`conflict-${crypto.randomUUID()}`);
+    const { client, received } = await connect(stub, 'user1');
+    const rpc = stub as unknown as Rpc;
+
+    await rpc.broadcast('first', { idempotencyKey: 'k' });
+    const error = await rpc.broadcast('second', { idempotencyKey: 'k' }).catch((caught: unknown) => caught);
+    await rpc.broadcast('done');
+
+    expect(isIdempotencyKeyConflict(error)).toBe(true);
+    await vi.waitFor(() => expect(received).toEqual(['first', 'done']));
     client.close();
   });
 

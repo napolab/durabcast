@@ -1,10 +1,13 @@
 import { retryable } from 'cloudflare:durable-objects';
 import { DurableObject } from 'cloudflare:workers';
 import { createApp } from './app';
+import { messageDigest } from './message-digest';
 import {
   type Alarm,
   DEFAULT_INTERVAL,
   DEFAULT_TIMEOUT,
+  IdempotencyKeyConflictError,
+  type KeyEntry,
   type RecentKeys,
   RoomDidNotSettleError,
   type RoomEffect,
@@ -23,7 +26,8 @@ import {
 import type { Env } from 'hono';
 import type { BroadcastMessageOptions, BroadcastOptions, WebSocketAttachment } from './types';
 
-// The ctx.storage key of the recent idempotency keys (the newest MAX_RECENT_KEYS, oldest first).
+// The ctx.storage key of the recent idempotency keys (the newest MAX_RECENT_KEYS, oldest first),
+// each `{ key, digest }` (a plain string: a key stored by an earlier version, see KeyEntry).
 export const RECENT_KEYS_STORAGE_KEY = 'durabcast:recent-idempotency-keys';
 
 type BroadcastMessageAppType = ReturnType<typeof createApp>;
@@ -136,10 +140,16 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
    * Sends `message` to every open socket in the room, or to those `options.uid` /
    * `options.excludes` select.
    *
-   * With `options.idempotencyKey`, a key the room has seen among its last 256 keys delivers
-   * nothing, so a call the runtime retries is delivered once. The keys are kept in
-   * `ctx.storage` (`RECENT_KEYS_STORAGE_KEY`), and the call returns a promise because it reads
-   * them first. Without a key the call is synchronous, and a retried call delivers again.
+   * With `options.idempotencyKey`, a key the room has seen with the same message among its
+   * last 256 keys delivers nothing, so a call the runtime retries is delivered once. The keys
+   * are kept in `ctx.storage` (`RECENT_KEYS_STORAGE_KEY`) with a SHA-256 digest of their
+   * message, and the call returns a promise because it digests the message and reads them
+   * first. Without a key the call is synchronous, and a retried call delivers again.
+   *
+   * The same key with a different message (or a key stored by a version before digests,
+   * whose message is unknown) is a conflict: nothing is delivered or stored, the conflict is
+   * logged and the promise rejects with `IdempotencyKeyConflictError`. A key claimed first
+   * therefore never drops a later, different message silently.
    *
    * A key longer than `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters throws
    * `IdempotencyKeyTooLongError` (a `TypeError`) synchronously, before anything is delivered.
@@ -152,14 +162,21 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
       return;
     }
     checkIdempotencyKey(idempotencyKey);
-    // Storage I/O keeps the input gate closed, so no other event interleaves before dispatch.
-    return this.ctx.storage.get<string[]>(RECENT_KEYS_STORAGE_KEY).then((keys) => {
-      this.dispatch(
-        { kind: 'publishedOnce', data: message, target, key: idempotencyKey },
-        { kind: 'unknown' },
-        { kind: 'stored', keys: keys ?? [] },
-      );
-    });
+    // The digest first: it is not storage I/O, so other events may run while it is computed.
+    // The storage read and the dispatch after it stay one step: storage I/O keeps the input
+    // gate closed, so no other event interleaves between them.
+    return messageDigest(message).then((digest) =>
+      this.ctx.storage.get<KeyEntry[]>(RECENT_KEYS_STORAGE_KEY).then((entries) => {
+        const refused = this.dispatch(
+          { kind: 'publishedOnce', data: message, target, key: idempotencyKey, digest },
+          { kind: 'unknown' },
+          { kind: 'stored', entries: entries ?? [] },
+        );
+        if (refused.length === 0) return;
+        console.warn('durabcast: idempotencyKey conflict, nothing delivered', idempotencyKey);
+        throw new IdempotencyKeyConflictError(idempotencyKey);
+      }),
+    );
   }
 
   isAliveSocket(ws: WebSocket): boolean {
@@ -226,7 +243,13 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   // already run stays done, and the next event rebuilds the room from the runtime.
   // `recent`: only a keyed broadcast reads the idempotency keys; every other handler leaves
   // them unknown, and the room then never writes them.
-  private dispatch(event: RoomEvent<WebSocket>, alarm: Alarm, recent: RecentKeys = { kind: 'unknown' }): void {
+  // Returns the keys the room refused (`refuse` effects run): a keyed broadcast rejects its
+  // call for them once the room settled.
+  private dispatch(
+    event: RoomEvent<WebSocket>,
+    alarm: Alarm,
+    recent: RecentKeys = { kind: 'unknown' },
+  ): readonly string[] {
     const machine = createRoomMachine<WebSocket>(
       toRoomConfig({
         clientMessages: this.CLIENT_MESSAGES,
@@ -236,16 +259,25 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
         timeout: this.TIMEOUT,
       }),
     );
+    const refused: string[] = [];
+    const run = (effect: RoomEffect<WebSocket>): RoomEvent<WebSocket> => {
+      if (effect.kind === 'refuse') refused.push(effect.key);
+      return this.run(effect);
+    };
     try {
-      settle(machine.transition(rebuild(this.snapshot(alarm, recent)), event), machine, (effect) => this.run(effect));
+      settle(machine.transition(rebuild(this.snapshot(alarm, recent)), event), machine, run);
     } catch (error) {
       if (!(error instanceof RoomDidNotSettleError)) throw error;
       console.error('durabcast: room did not settle', error);
     }
+    return refused;
   }
 
   private run(effect: RoomEffect<WebSocket>): RoomEvent<WebSocket> {
     switch (effect.kind) {
+      // Nothing to do here: dispatch records the key, and broadcast rejects its call.
+      case 'refuse':
+        return { kind: 'refused', key: effect.key };
       // A throwing send fails only that socket: the room closes it and keeps delivering (#24).
       case 'send':
         try {
@@ -278,7 +310,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
       // durable, so the completion is dispatched without awaiting.
       case 'remember':
         this.ctx.storage
-          .put(RECENT_KEYS_STORAGE_KEY, effect.keys)
+          .put(RECENT_KEYS_STORAGE_KEY, effect.entries)
           .catch((error: unknown) => console.error('durabcast: remembering idempotency keys failed', error));
         return { kind: 'remembered' };
       case 'setAlarm':
@@ -294,8 +326,11 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   }
 }
 
+export { scopedIdempotencyKey } from './message-digest';
 export {
+  IdempotencyKeyConflictError,
   IdempotencyKeyTooLongError,
+  isIdempotencyKeyConflict,
   MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_RECENT_KEYS,
   RoomDidNotSettleError,
