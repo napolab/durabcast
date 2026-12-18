@@ -188,9 +188,10 @@ const route = app
     "/rooms/:roomId",
     upgrade(),
     validator("query", (query, c) => {
-      const uid = query.uid;
+      // uid is optional: an anonymous viewer gets a generated one
+      const uid = query.uid ?? crypto.randomUUID();
       if (typeof uid !== "string" || uid.length === 0) {
-        return c.text("uid is required", 400);
+        return c.text("uid, when given, must be a non-empty string", 400);
       }
       return { uid };
     }),
@@ -490,6 +491,27 @@ app.post("/rooms/:roomId/broadcast", async (c) => {
 
 Auto-responses such as `ping` / `pong` (`requestResponsePair`) are answered by the runtime and keep working in either mode.
 
+### Connecting Without a `uid` and Greeting a Socket (`onConnect`)
+
+`uid` is optional. `GET /rooms/:roomId` without `?uid=` (for example a read-only viewer) is accepted, and the socket gets a generated uid (`crypto.randomUUID()`). An empty `?uid=` or a repeated `uid` is still rejected with `400`. `createRoom(roomId)` called directly without a uid does the same.
+
+Override `onConnect(ws, attachment)` to send an initial message to every socket the room accepts. It runs right after the socket is accepted, before any broadcast reaches it. A common pattern is "signal + pull": tell the client the latest version so that it can catch up over HTTP.
+
+```ts
+import { BroadcastMessage, type WebSocketAttachment } from "durabcast";
+
+export class VersionedRoom extends BroadcastMessage {
+  protected onConnect(ws: WebSocket, attachment: WebSocketAttachment): void {
+    ws.send(JSON.stringify({ type: "hello", uid: attachment.uid, version: 42 }));
+  }
+}
+```
+
+- `onConnect` is **called, not awaited**. If it returns a promise, `createRoom` (and so the `101` response) does not wait for it. Send what you already have synchronously. If you must read storage first, start the read in `onConnect` and send when it resolves.
+- A throw, or a rejection of the returned promise, is logged and closes that socket with code `1011` (`"internal error"`). The other sockets are not affected.
+- Prefer `ws.send` for a message meant for this socket only. `this.broadcast()` also works inside `onConnect`, and reaches the new socket as well.
+- The default `onConnect` does nothing.
+
 ### Socket Failures and the Close Handshake
 
 One failing socket never stops the room:
@@ -544,6 +566,7 @@ These protected methods and fields are available within any class that extends `
 - **`AUTO_CLOSE`**: Returns the value of `options.autoClose`, defaulting to `true` if not set.
 - **`INTERVAL`**: Returns the value of `options.interval`, defaulting to `30000` (30 seconds) if not set.
 - **`TIMEOUT`**: Returns the value of `options.timeout`, defaulting to `60000` (60 seconds) if not set.
+- **`onConnect(ws, attachment)`**: Called once for every socket `createRoom` accepts. The default does nothing. See [Connecting Without a `uid` and Greeting a Socket](#connecting-without-a-uid-and-greeting-a-socket-onconnect).
 - **`REQUEST_RESPONSE_PAIR`**: Returns a `WebSocketRequestResponsePair` object using the `options.requestResponsePair` values, defaulting to `'ping'` and `'pong'` if not set.
 - **`sessions`** *(deprecated)*: A `Set` of the open sockets in `this.ctx.getWebSockets()`. The connection set is no longer kept in memory: every event rebuilds the room from `ctx.getWebSockets()`, the socket attachments and storage, so it survives hibernation. Read `this.ctx.getWebSockets()` directly instead. Because `sessions` is now a getter, a subclass that redeclares it as a field (`protected sessions = new Set()`) no longer compiles (TS2610): remove that line.
 

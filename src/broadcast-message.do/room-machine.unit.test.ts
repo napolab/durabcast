@@ -49,6 +49,13 @@ const closing = (socket: S, cause: CloseCause, lastSeenAt = 90, uid = `u${socket
   lastSeenAt,
   phase: { kind: 'closing', cause },
 });
+// #26: a conn accepted by createRoom whose onConnect has not run yet
+const greeting = (socket: S, lastSeenAt = 100, uid = `u${socket}`): Conn<S> => ({
+  socket,
+  uid,
+  lastSeenAt,
+  phase: { kind: 'greeting' },
+});
 const FAULT: CloseCause = { kind: 'fault' };
 const peer = (code: number, reason: string): CloseCause => ({ kind: 'peer', code, reason });
 const to = (socket: S, data: string): Delivery<S> => ({ socket, data });
@@ -72,6 +79,8 @@ const complete = (effect: RoomEffect<S>): RoomEvent<S> => {
   switch (effect.kind) {
     case 'close':
       return { kind: 'closeDone', socket: effect.socket };
+    case 'greet':
+      return { kind: 'greeted', socket: effect.socket };
     case 'send':
       return { kind: 'sent', socket: effect.socket };
     case 'setAlarm':
@@ -88,6 +97,10 @@ const complete = (effect: RoomEffect<S>): RoomEvent<S> => {
 // Same, except that every send throws (#24).
 const failSends = (effect: RoomEffect<S>): RoomEvent<S> =>
   effect.kind === 'send' ? { kind: 'sendFailed', socket: effect.socket } : complete(effect);
+
+// Same, except that every onConnect throws (#26).
+const failGreets = (effect: RoomEffect<S>): RoomEvent<S> =>
+  effect.kind === 'greet' ? { kind: 'greetFailed', socket: effect.socket } : complete(effect);
 
 const everyone = { uid: [], excludes: [] } as const;
 
@@ -228,10 +241,18 @@ type Row = { name: string; config?: RoomConfig; from: Room<S>; event: RoomEvent<
 const rows: Row[] = [
   // ---- idle
   {
-    name: 'idle + connected → live with one open conn seen now, alarm kept',
+    name: 'idle + connected → live with one greeting conn seen now, alarm kept',
     from: idle(armed(5), 100),
     event: { kind: 'connected', socket: 'a', uid: 'ua' },
-    expected: live([open('a', 100, 'ua')], [], armed(5), 100),
+    expected: live([greeting('a', 100, 'ua')], [], armed(5), 100),
+  },
+  { name: 'idle + greeted → same', from: idle(), event: { kind: 'greeted', socket: 'a' }, expected: 'same' },
+  // a late rejection of onConnect for a socket that is gone: nothing to close
+  {
+    name: 'idle + greetFailed → same',
+    from: idle(UNKNOWN),
+    event: { kind: 'greetFailed', socket: 'a' },
+    expected: 'same',
   },
   {
     name: 'idle + published → same',
@@ -285,16 +306,84 @@ const rows: Row[] = [
 
   // ---- live: connected
   {
-    name: 'live + connected (new socket) → appended as open, seen now',
+    name: 'live + connected (new socket) → appended as greeting, seen now',
     from: live([open('a', 1)], [to('a', 'x')], armed(2), 100),
     event: { kind: 'connected', socket: 'b', uid: 'ub' },
-    expected: live([open('a', 1), open('b', 100, 'ub')], [to('a', 'x')], armed(2), 100),
+    expected: live([open('a', 1), greeting('b', 100, 'ub')], [to('a', 'x')], armed(2), 100),
   },
   {
-    name: 'live + connected (already rebuilt) → replaced in place',
+    name: 'live + connected (already rebuilt) → replaced in place as greeting',
     from: live([open('a', 1, 'old'), open('b', 2)], [], NONE, 100),
     event: { kind: 'connected', socket: 'a', uid: 'new' },
-    expected: live([open('a', 100, 'new'), open('b', 2)], [], NONE, 100),
+    expected: live([greeting('a', 100, 'new'), open('b', 2)], [], NONE, 100),
+  },
+
+  // ---- live: greeted / greetFailed (#26)
+  {
+    name: 'live + greeted → that greeting conn open, the others and the outbox kept',
+    from: live([greeting('a', 7), greeting('b', 8), open('c')], [to('c', 'x')], armed(2), 100),
+    event: { kind: 'greeted', socket: 'a' },
+    expected: live([open('a', 7), greeting('b', 8), open('c')], [to('c', 'x')], armed(2), 100),
+  },
+  {
+    name: 'live + greeted for an open conn → same',
+    from: live([open('a')]),
+    event: { kind: 'greeted', socket: 'a' },
+    expected: 'same',
+  },
+  {
+    name: 'live + greeted for a closing conn → same',
+    from: live([closing('a', peer(4001, 'bye'))]),
+    event: { kind: 'greeted', socket: 'a' },
+    expected: 'same',
+  },
+  {
+    name: 'live + greeted for an unknown socket → same',
+    from: live([greeting('a')]),
+    event: { kind: 'greeted', socket: 'z' },
+    expected: 'same',
+  },
+  {
+    name: 'live + greetFailed (sync throw) → that greeting conn closing(fault), the others kept',
+    from: live([greeting('a', 7), open('b')], [to('b', 'x')], armed(2), 100),
+    event: { kind: 'greetFailed', socket: 'a' },
+    expected: live([closing('a', FAULT, 7), open('b')], [to('b', 'x')], armed(2), 100),
+  },
+  {
+    name: 'live + greetFailed (later rejection) → that open conn closing(fault), its deliveries dropped',
+    from: live([open('a', 7), open('b')], [to('a', '1'), to('b', '2')], UNKNOWN, 100),
+    event: { kind: 'greetFailed', socket: 'a' },
+    expected: live([closing('a', FAULT, 7), open('b')], [to('b', '2')], UNKNOWN, 100),
+  },
+  {
+    name: 'live + greetFailed for a closing conn → same: the first cause wins',
+    from: live([closing('a', peer(4001, 'bye')), open('b')]),
+    event: { kind: 'greetFailed', socket: 'a' },
+    expected: 'same',
+  },
+  {
+    name: 'live + greetFailed for an unknown socket → same, not upserted',
+    from: live([open('a')], [to('a', '1')], UNKNOWN),
+    event: { kind: 'greetFailed', socket: 'z' },
+    expected: 'same',
+  },
+  {
+    name: 'live + published → a greeting conn gets nothing until it is greeted',
+    from: live([greeting('a'), open('b')]),
+    event: { kind: 'published', data: 'x', target: everyone },
+    expected: live([greeting('a'), open('b')], [to('b', 'x')]),
+  },
+  {
+    name: 'live + clientMessage (relay) → a greeting conn gets nothing until it is greeted',
+    from: live([greeting('a'), open('b')]),
+    event: { kind: 'clientMessage', socket: 'b', data: 'hi' },
+    expected: live([greeting('a'), open('b')], [to('b', 'hi')]),
+  },
+  {
+    name: 'live + alarmFired → a stale greeting conn is not swept (it is greeted within the same dispatch)',
+    from: live([greeting('a', 0), open('b', 0)], [], NONE, 100),
+    event: { kind: 'alarmFired' },
+    expected: live([greeting('a', 0), stale('b', 0)], [], NONE, 100),
   },
 
   // ---- live: published
@@ -494,6 +583,12 @@ describe('transition', () => {
     const settled = settle(machine.transition(from, event), machine, failSends);
     expect(machine.fx(settled)).toEqual([]);
   });
+
+  it.each(rows)('settles when every onConnect throws, after: $name', ({ config = alarmConfig, from, event }) => {
+    const machine = createRoomMachine<S>(config);
+    const settled = settle(machine.transition(from, event), machine, failGreets);
+    expect(machine.fx(settled)).toEqual([]);
+  });
 });
 
 describe('fx', () => {
@@ -528,6 +623,31 @@ describe('fx', () => {
         { kind: 'close', socket: 'b', code: 1011, reason: 'internal error' },
         { kind: 'close', socket: 'c', code: 1000, reason: '' },
       ],
+    },
+    {
+      name: 'live: close, then greet, then send, then setAlarm (#26)',
+      room: live([greeting('a'), stale('b'), open('c'), greeting('d')], [to('c', '1')], NONE, 100),
+      expected: [
+        { kind: 'close', socket: 'b', code: 1000, reason: 'idle timeout' },
+        { kind: 'greet', socket: 'a' },
+        { kind: 'greet', socket: 'd' },
+        { kind: 'send', socket: 'c', data: '1' },
+        { kind: 'setAlarm', at: 130 },
+      ],
+    },
+    {
+      name: 'live, only greeting conns → greet, and setAlarm (a greeting conn is not closing)',
+      room: live([greeting('a')], [], NONE, 100),
+      expected: [
+        { kind: 'greet', socket: 'a' },
+        { kind: 'setAlarm', at: 130 },
+      ],
+    },
+    {
+      name: 'live, greeting, autoClose off → greet only',
+      config: offConfig,
+      room: live([greeting('a')], [], NONE, 100),
+      expected: [{ kind: 'greet', socket: 'a' }],
     },
     { name: 'live, armed → no setAlarm', room: live([open('a')], [], armed(5)), expected: [] },
     { name: 'live, unknown → no setAlarm', room: live([open('a')], [], UNKNOWN), expected: [] },
@@ -629,6 +749,54 @@ describe('settle scales with the room', () => {
     });
     expect(ran).toEqual(expected);
     expect(settled).toEqual(idle(NONE));
+  });
+
+  // A throwing onConnect swaps its greet for a close (#26), like a failed send.
+  it.each([
+    {
+      name: 'onConnect succeeds',
+      from: idle(NONE, 100),
+      run: complete,
+      expected: ['greet', 'setAlarm'],
+      settled: live([open('a', 100, 'ua')], [], armed(130), 100),
+    },
+    {
+      // greet + close + deleteAlarm: exactly the default bound 2 * fx.length + 1 (fx = [greet])
+      name: 'onConnect throws on an armed room that then empties',
+      from: idle(armed(1), 100),
+      run: failGreets,
+      expected: ['greet', 'close', 'deleteAlarm'],
+      settled: idle(NONE, 100),
+    },
+  ])('connected on an idle room runs: $name', ({ from, run, expected, settled }) => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const start = machine.transition(from, { kind: 'connected', socket: 'a', uid: 'ua' });
+    const ran: RoomEffect<S>[] = [];
+    const room = settle(start, machine, (effect) => {
+      ran.push(effect);
+      return run(effect);
+    });
+    expect(ran.map((effect) => effect.kind)).toEqual(expected);
+    expect(room).toEqual(settled);
+  });
+
+  it('a throwing onConnect closes that socket with 1011', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const ran: RoomEffect<S>[] = [];
+    const start = machine.transition(live([open('b')], [], armed(1), 100), {
+      kind: 'connected',
+      socket: 'a',
+      uid: 'ua',
+    });
+    const settled = settle(start, machine, (effect) => {
+      ran.push(effect);
+      return failGreets(effect);
+    });
+    expect(ran).toEqual([
+      { kind: 'greet', socket: 'a' },
+      { kind: 'close', socket: 'a', code: 1011, reason: 'internal error' },
+    ]);
+    expect(settled).toEqual(live([open('b')], [], armed(1), 100));
   });
 
   it('a failed send closes that socket with 1011 and the other deliveries still run', () => {

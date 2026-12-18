@@ -1,6 +1,6 @@
-import { env, listDurableObjectIds, runInDurableObject } from 'cloudflare:test';
+import { SELF, env, listDurableObjectIds, runInDurableObject } from 'cloudflare:test';
 import { vi } from 'vitest';
-import { BroadcastMessage, type BroadcastMessageOptions } from './broadcast-message.do';
+import { BroadcastMessage, type BroadcastMessageOptions, type WebSocketAttachment } from './broadcast-message.do';
 import type { InternalBroadcastMessage } from './broadcast-message.do/internal';
 import { closeFrame } from './broadcast-message.do/room-machine';
 
@@ -787,5 +787,170 @@ describe('BroadcastMessage socket failures (#24)', () => {
         expect(closeWith(closeFrame({ kind: 'peer', code, reason: '' }).code)).not.toThrow();
       },
     );
+  });
+});
+
+describe('BroadcastMessage optional uid and onConnect (#26)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const connect = async (stub: DurableObjectStub, query = '?uid=user1') => {
+    const res = await stub.fetch(`http://localhost/rooms/room1${query}`, { headers: { Upgrade: 'websocket' } });
+    const client = res.webSocket;
+    if (client === null) throw new Error('no websocket');
+    client.accept();
+    return client;
+  };
+  const closeEventOf = (client: WebSocket) =>
+    new Promise<{ code: number; reason: string }>((resolve) => {
+      client.addEventListener('close', (event) => resolve({ code: event.code, reason: event.reason }));
+    });
+  const messagesOf = (client: WebSocket) => {
+    const received: unknown[] = [];
+    client.addEventListener('message', (event) => received.push(event.data));
+    return received;
+  };
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('createRoom without a uid stores a generated one in the attachment', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1');
+      await instance.createRoom('room1');
+      const [a, b] = state.getWebSockets().map((ws) => (ws.deserializeAttachment() as WebSocketAttachment).uid);
+
+      expect(a).toMatch(uuid);
+      expect(b).toMatch(uuid);
+      expect(a).not.toBe(b);
+    });
+  });
+
+  it('a request without a uid through the Worker gets 101 and a generated uid', async () => {
+    const res = await SELF.fetch('http://localhost/rooms/anonymous-room', { headers: { Upgrade: 'websocket' } });
+    expect(res.status).toBe(101);
+    res.webSocket?.accept();
+
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.idFromName('anonymous-room'));
+    await runInDurableObject(stub, async (_instance: InternalBroadcastMessage, state) => {
+      const [server] = state.getWebSockets();
+      expect((server.deserializeAttachment() as WebSocketAttachment).uid).toMatch(uuid);
+    });
+  });
+
+  it('calls onConnect once with the accepted socket and its attachment', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      const calls: [WebSocket, WebSocketAttachment][] = [];
+      instance.onConnect = (ws, attachment) => {
+        calls.push([ws, attachment]);
+      };
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0][0]).toBe(server);
+      expect(calls[0][1]).toEqual({ roomId: 'room1', uid: 'user1', connectedAt: expect.any(Date) });
+    });
+  });
+
+  it('a message onConnect sends reaches the new client first', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      instance.onConnect = (ws) => ws.send('{"v":1}');
+    });
+
+    const client = await connect(stub);
+    const received = messagesOf(client);
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      instance.broadcast('after');
+    });
+
+    await vi.waitFor(() => expect(received).toEqual(['{"v":1}', 'after']));
+  });
+
+  it('a throwing onConnect closes that socket with 1011', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      instance.onConnect = () => {
+        throw new Error('no greeting');
+      };
+    });
+
+    const client = await connect(stub);
+
+    expect(await closeEventOf(client)).toEqual({ code: 1011, reason: 'internal error' });
+  });
+
+  it('a rejecting onConnect closes that socket with 1011 afterwards', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+    let reject = (_: unknown) => {};
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      instance.onConnect = () =>
+        new Promise<void>((_, r) => {
+          reject = r;
+        });
+    });
+
+    const client = await connect(stub);
+    const closed = closeEventOf(client);
+    const received = messagesOf(client);
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+      instance.broadcast('while pending');
+    });
+    await vi.waitFor(() => expect(received).toEqual(['while pending']));
+
+    await runInDurableObject(stub, async () => {
+      reject(new Error('late failure'));
+    });
+
+    expect(await closed).toEqual({ code: 1011, reason: 'internal error' });
+  });
+
+  it('onConnect is not awaited: createRoom resolves while its promise is pending', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      instance.onConnect = () => new Promise<void>(() => {});
+      const now = Date.now();
+
+      const ws = await instance.createRoom('room1', 'user1');
+
+      expect(ws).toBeInstanceOf(WebSocket);
+      expect(state.getWebSockets()).toHaveLength(1);
+      expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(now + instance.INTERVAL);
+    });
+  });
+
+  it('onConnect may call this.broadcast(): delivered once, and the room still sets its alarm', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [first] = state.getWebSockets();
+      vi.spyOn(first, 'send');
+      vi.spyOn(state.storage, 'setAlarm');
+      await state.storage.deleteAlarm();
+      let second: WebSocket | undefined;
+      instance.onConnect = (ws, attachment) => {
+        second = ws;
+        vi.spyOn(ws, 'send');
+        instance.broadcast(`joined ${attachment.uid}`);
+      };
+
+      await instance.createRoom('room1', 'user2');
+      if (second === undefined) throw new Error('onConnect was not called');
+
+      expect(first.send).toHaveBeenCalledTimes(1);
+      expect(first.send).toHaveBeenCalledWith('joined user2');
+      // the nested broadcast treats the new socket as open already
+      expect(second.send).toHaveBeenCalledTimes(1);
+      expect(second.send).toHaveBeenCalledWith('joined user2');
+      expect(second.readyState).toBe(WebSocket.OPEN);
+      expect(state.storage.setAlarm).toHaveBeenCalledTimes(1);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
   });
 });

@@ -32,14 +32,18 @@ describe('Room Creation API', () => {
     expect(mockService.createRoom).toHaveBeenCalledWith('testRoom', 'testUser');
   });
 
-  it('returns 400 when uid query parameter is missing', async () => {
+  it('generates a uid when the uid query parameter is missing (#26)', async () => {
+    const mockWebSocket = new WebSocket('ws://example.com');
+    mockService.createRoom.mockResolvedValue(mockWebSocket);
+
     const response = await app.request('http://localhost/rooms/testRoom', {
       headers: {
         Upgrade: 'websocket',
       },
     });
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(101);
+    expect(mockService.createRoom).toHaveBeenCalledWith('testRoom', expect.stringMatching(/^[0-9a-f-]{36}$/));
   });
 
   it('returns 400 when uid query parameter is invalid', async () => {
@@ -82,7 +86,14 @@ describe('Room Creation API', () => {
 
     expectTypeOf(client.rooms[':roomId'].$get)
       .parameter(0)
-      .toEqualTypeOf<{ query: { uid: string } } & { param: { roomId: string } }>();
+      .toEqualTypeOf<{ query: { uid?: string } } & { param: { roomId: string } }>();
+    // a call that passes the uid, as before #26, still type-checks
+    expectTypeOf({ query: { uid: 'u' }, param: { roomId: 'r' } }).toMatchTypeOf<
+      Parameters<(typeof client.rooms)[':roomId']['$get']>[0]
+    >();
+    expectTypeOf({ query: {}, param: { roomId: 'r' } }).toMatchTypeOf<
+      Parameters<(typeof client.rooms)[':roomId']['$get']>[0]
+    >();
   });
 
   it('handles service error correctly', async () => {

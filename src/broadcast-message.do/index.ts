@@ -74,7 +74,11 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     this.ctx.setWebSocketAutoResponse(this.REQUEST_RESPONSE_PAIR);
   }
 
-  protected async createRoom(roomId: string, uid: string): Promise<WebSocket> {
+  /**
+   * Accepts a socket into the room. Without a `uid` (#26: an anonymous viewer) one is
+   * generated with `crypto.randomUUID()`.
+   */
+  protected async createRoom(roomId: string, uid: string = crypto.randomUUID()): Promise<WebSocket> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -91,6 +95,17 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
 
     return client;
   }
+
+  /**
+   * Called once for every socket `createRoom` accepts, right after it is accepted and before
+   * any broadcast reaches it (#26). Override it to send an initial message, e.g. the latest
+   * version so the client can catch up over HTTP: `ws.send(JSON.stringify({ version }))`.
+   *
+   * It is called, not awaited: `createRoom` returns without waiting for a returned promise.
+   * A throw, or a rejection of the returned promise, closes that socket with 1011.
+   * The default does nothing.
+   */
+  protected onConnect(ws: WebSocket, attachment: WebSocketAttachment): void | Promise<void> {}
 
   broadcast(message: string | ArrayBuffer, options: BroadcastOptions = {}): void {
     const { excludes = [], uid = [] } = options;
@@ -175,6 +190,20 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
           return { kind: 'sent', socket: effect.socket };
         } catch {
           return { kind: 'sendFailed', socket: effect.socket };
+        }
+      // onConnect is called, not awaited (#26): awaiting a non-storage promise would open the
+      // input gate in the middle of this loop. A later rejection is its own event.
+      case 'greet':
+        try {
+          const result = this.onConnect(effect.socket, effect.socket.deserializeAttachment());
+          Promise.resolve(result).catch((error: unknown) => {
+            console.error('durabcast: onConnect rejected', error);
+            this.dispatch({ kind: 'greetFailed', socket: effect.socket }, { kind: 'unknown' });
+          });
+          return { kind: 'greeted', socket: effect.socket };
+        } catch (error) {
+          console.error('durabcast: onConnect threw', error);
+          return { kind: 'greetFailed', socket: effect.socket };
         }
       // The socket may already be closed by the runtime (a reply to a peer close): nothing to do.
       case 'close':

@@ -22,7 +22,12 @@ export type CloseCause =
   | { readonly kind: 'fault' } // webSocketError or a failed send (#24)
   | { readonly kind: 'stale' };
 
-export type ConnPhase = { readonly kind: 'open' } | { readonly kind: 'closing'; readonly cause: CloseCause };
+// greeting: accepted by createRoom, onConnect not yet run (#26). It exists only inside the
+// createRoom dispatch: rebuild never produces it, so it needs no durable copy.
+export type ConnPhase =
+  | { readonly kind: 'greeting' }
+  | { readonly kind: 'open' }
+  | { readonly kind: 'closing'; readonly cause: CloseCause };
 
 export type Conn<S> = {
   readonly socket: S;
@@ -55,6 +60,8 @@ export type Target<S> = { readonly uid: readonly string[]; readonly excludes: re
 
 export type RoomEvent<S> =
   | { readonly kind: 'connected'; readonly socket: S; readonly uid: string }
+  | { readonly kind: 'greeted'; readonly socket: S }
+  | { readonly kind: 'greetFailed'; readonly socket: S } // a sync throw, or a later rejection
   | { readonly kind: 'published'; readonly data: Data; readonly target: Target<S> }
   | { readonly kind: 'clientMessage'; readonly socket: S; readonly data: Data }
   | { readonly kind: 'sent'; readonly socket: S }
@@ -68,6 +75,7 @@ export type RoomEvent<S> =
 
 export type RoomEffect<S> =
   | { readonly kind: 'close'; readonly socket: S; readonly code: number; readonly reason: string }
+  | { readonly kind: 'greet'; readonly socket: S } // call onConnect (#26)
   | { readonly kind: 'send'; readonly socket: S; readonly data: Data }
   | { readonly kind: 'setAlarm'; readonly at: number }
   | { readonly kind: 'deleteAlarm' };
@@ -213,7 +221,7 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
       case 'connected':
         return roomOf(
           room,
-          [{ socket: event.socket, uid: event.uid, lastSeenAt: room.now, phase: { kind: 'open' } }],
+          [{ socket: event.socket, uid: event.uid, lastSeenAt: room.now, phase: { kind: 'greeting' } }],
           [],
         );
       case 'alarmSet':
@@ -224,6 +232,8 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         return upsertClosing(room, [], [], event.socket, { kind: 'peer', code: event.code, reason: event.reason });
       case 'errored':
         return upsertClosing(room, [], [], event.socket, { kind: 'fault' });
+      case 'greeted':
+      case 'greetFailed':
       case 'published':
       case 'clientMessage':
       case 'sent':
@@ -241,11 +251,32 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
   const fromLive = (room: Live<S>, event: RoomEvent<S>): Room<S> => {
     switch (event.kind) {
       case 'connected': {
-        const conn: Conn<S> = { socket: event.socket, uid: event.uid, lastSeenAt: room.now, phase: { kind: 'open' } };
+        const conn: Conn<S> = {
+          socket: event.socket,
+          uid: event.uid,
+          lastSeenAt: room.now,
+          phase: { kind: 'greeting' },
+        };
         const known = room.conns.some((c) => c.socket === event.socket);
         const conns = known ? room.conns.map((c) => (c.socket === event.socket ? conn : c)) : [...room.conns, conn];
         return roomOf(room, conns, room.outbox);
       }
+      case 'greeted':
+        return room.conns.some((conn) => conn.socket === event.socket && conn.phase.kind === 'greeting')
+          ? roomOf(
+              room,
+              room.conns.map(
+                (conn): Conn<S> => (conn.socket === event.socket ? { ...conn, phase: { kind: 'open' } } : conn),
+              ),
+              room.outbox,
+            )
+          : room;
+      // a sync throw (greeting) or a later rejection of onConnect's promise (open); a closing
+      // conn keeps its first cause, and a socket that is gone is not brought back
+      case 'greetFailed':
+        return room.conns.some((conn) => conn.socket === event.socket && conn.phase.kind !== 'closing')
+          ? markClosing(room, [event.socket], { kind: 'fault' })
+          : room;
       case 'published': {
         const { uid, excludes } = event.target;
         const targets = room.conns.filter(
@@ -316,6 +347,9 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
             ? [{ kind: 'close', socket: conn.socket, ...closeFrame(conn.phase.cause) }]
             : [],
         );
+        const greets = room.conns.flatMap((conn): RoomEffect<S>[] =>
+          conn.phase.kind === 'greeting' ? [{ kind: 'greet', socket: conn.socket }] : [],
+        );
         const sends = room.outbox.map((delivery): RoomEffect<S> => ({ kind: 'send', ...delivery }));
         const alarms: RoomEffect<S>[] =
           autoClose.kind === 'alarm' &&
@@ -323,7 +357,7 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
           room.conns.some((conn) => conn.phase.kind !== 'closing')
             ? [{ kind: 'setAlarm', at: room.now + autoClose.interval }]
             : [];
-        return [...closes, ...sends, ...alarms];
+        return [...closes, ...greets, ...sends, ...alarms];
       }
       default: {
         const _exhaustive: never = room;
@@ -344,7 +378,8 @@ export class RoomDidNotSettleError extends Error {
 
 // The driver loop: run the first pending effect, feed its completion event back, until `fx`
 // is empty. Every completion event removes its own effect. It adds none, except that
-// `sendFailed` swaps its `send` for one `close` of that socket (#24), and a room emptied by
+// `sendFailed` swaps its `send` for one `close` of that socket (#24), `greetFailed` swaps its
+// `greet` for one `close` (#26), and a room emptied by
 // `closeDone` may then owe one `deleteAlarm`. So a room settles within
 // `2 * fx(room).length + 1` steps (see the "settles" table tests); the bound, sized to the
 // room, only turns a modelling bug into an error.

@@ -1,4 +1,4 @@
-import type { BroadcastMessageAppType, BroadcastMessageOptions, BroadcastOptions } from '.';
+import type { BroadcastMessageAppType, BroadcastMessageOptions, BroadcastOptions, WebSocketAttachment } from '.';
 
 export interface InternalBroadcastMessage extends DurableObject {
   // constants
@@ -16,7 +16,8 @@ export interface InternalBroadcastMessage extends DurableObject {
 
   // internal methods
   onStart(): Promise<void>;
-  createRoom(roomId: string, uid: string): Promise<WebSocket>;
+  createRoom(roomId: string, uid?: string): Promise<WebSocket>;
+  onConnect(ws: WebSocket, attachment: WebSocketAttachment): void | Promise<void>;
 
   // public methods
   broadcast(message: string, options?: BroadcastOptions): void;
