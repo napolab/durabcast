@@ -10,9 +10,14 @@
 //     `transition(room, event) -> room` and `fx(room) -> List[Effect]` are pure.
 // * The DRIVER (the only impure part): every handler rebuilds the room from what
 //   survives hibernation (`rebuild`: ctx.getWebSockets() + attachments +
-//   auto-response timestamps + storage alarm + now), applies one event, then runs
-//   fx(room)[0] against the runtime, feeds its completion event back through
-//   `transition`, and repeats until fx(room) is empty ("settles").
+//   auto-response timestamps + storage alarm + now), applies one event, then settles
+//   it in ROUNDS: it computes fx(room) once, runs those effects in order against the
+//   runtime and feeds each completion event back through `transition`, and recomputes
+//   fx(room) only when the round is used up, or right after a failed send or greet
+//   (the only completions that add an effect: a close). It stops when fx(room) is empty
+//   ("settles"). A round equals running fx(room)[0] one at a time, since every other
+//   completion removes exactly its own effect (`roundsMatchSteps`); it computes fx a
+//   constant number of times per handler instead of once per effect.
 //   Each handler is ONE atomic action: the driver never awaits between rebuild and
 //   settle. The only awaited call is storage.getAlarm() BEFORE rebuild in createRoom
 //   (storage I/O holds the input gate); storage writes are issued without awaiting
@@ -55,6 +60,9 @@
 //     "noRemember"          the key is kept in the room only, never put to storage: the next
 //                           handler rebuilds without it (lost, as on hibernation)
 //     "wipeKeys"            an unkeyed broadcast, which never read the keys, puts an empty list
+//     "wholeRound"          settle runs the rest of a round after a failed send or greet,
+//                           although that failure changed fx(room) (e.g. an alarm is set
+//                           for a socket whose onConnect threw)
 //
 // Invariants (must hold on every correct* instance)
 //   ignoreNoClientFrames  in ignore mode no client frame is ever sent to anyone
@@ -82,6 +90,8 @@
 //   settles               every handler settles within bound(state) = 2 * fx(room).length
 //                         steps, fx(room) taken right after its event (settle runs exactly
 //                         that many steps, then fx(room) must be empty)
+//   roundsMatchSteps      settling in rounds leaves the same world (runtime, storage, room,
+//                         ghosts) as running fx(room)[0] one step at a time
 //   safety                conjunction of the above
 //
 // Reachability witnesses (VIOLATED BY DESIGN; a violation proves the guarded
@@ -117,6 +127,7 @@
 //   ... --main=bugNoDedup      --invariant=onceDelivered
 //   ... --main=bugNoRemember   --invariant=onceDelivered
 //   ... --main=bugWipeKeys     --invariant=syncLeavesKeys
+//   ... --main=bugWholeRound   --invariant=roundsMatchSteps
 //   # witnesses (must be violated):
 //   ... --main=correctRelayAlarm --invariant=<witnessFailWithDelivery|witnessStaleClosed|witnessWakeWithSockets|witnessClientRelayed|witnessAlarmSendsToStale|witnessLateGreetFailure|witnessDuplicateSuppressed|witnessKeyEvicted>
 //   ... --main=correctIgnoreLazy --invariant=<witnessStaleClosed|witnessLazyUnbounded>
@@ -134,6 +145,8 @@
 //   witnessDuplicateSuppressed, witnessKeyEvicted: [violation] as expected. The extra action
 //   dilutes the sampler: witnessLazyUnbounded is first violated after ~19 000 samples, so
 //   check.sh runs that one check with 40 000.
+// Settling in rounds (2026-12-18, same options): safety (now with roundsMatchSteps) [ok] on
+//   the three correct instances; bugWholeRound: roundsMatchSteps [violation].
 
 module room {
   const CLIENT_MODE: str
@@ -368,6 +381,7 @@ module room {
   var alarmWakes: int
   var wokeWithSockets: bool
   var unsettled: bool
+  var roundDiverged: bool           // settle in rounds left another world than step by step
   var greetFailedSocks: Set[int]    // sockets whose onConnect threw or rejected
   var syncChangedAlarm: bool        // a handler that only knows the alarm as Unknown changed it
   var rearmedEmpty: bool            // alarm() left an alarm stored with no open socket
@@ -464,11 +478,33 @@ module room {
     else if (BUG == "oneStepPerEffect") fx(r).length()
     else 2 * fx(r).length()
 
-  pure def settle(w: World, failing: Set[int], rejecting: Set[int], t: int): World =
+  // The reference: run fx(room)[0], feed its event back, recompute fx(room); repeat.
+  pure def settleSteps(w: World, failing: Set[int], rejecting: Set[int], t: int): World =
     range(0, settleBound(w.room)).foldl(w, (acc, _) => {
       val effs = fx(acc.room)
       if (effs.length() == 0) acc else runEffect(acc, effs.head(), failing, rejecting, t)
     })
+
+  // a failed send or greet: its completion swaps the effect for a close, so fx(room) changed
+  pure def swaps(w: World, ef: Effect, failing: Set[int]): bool = match ef {
+    | Send(d) => not(w.sk.get(d.to).phase == RtOpen and not(failing.contains(d.to)))
+    | Greet(s) => failing.contains(s)
+    | _ => false
+  }
+
+  // The driver (room-machine.ts settle): rounds. fx(room) is computed when the round is used
+  // up; a failed send or greet ends the round early (bug "wholeRound": it does not). The
+  // bound counts effects run, as in settleSteps.
+  pure def settle(w: World, failing: Set[int], rejecting: Set[int], t: int): World =
+    range(0, settleBound(w.room)).foldl({ w: w, round: List() }, (acc, _) => {
+      val effs = if (acc.round.length() == 0) fx(acc.w.room) else acc.round
+      if (effs.length() == 0) acc
+      else {
+        val ef = effs.head()
+        val ended = swaps(acc.w, ef, failing) and BUG != "wholeRound"
+        { w: runEffect(acc.w, ef, failing, rejecting, t), round: if (ended) List() else effs.tail() }
+      }
+    }).w
 
   pure def targetsOf(r: Room): Set[int] = view(r).outbox.foldl(Set(), (acc, d) => acc.union(Set(d.to)))
 
@@ -495,6 +531,7 @@ module room {
       },
     }
     val w = settle(w0, failing, Set(), now)
+    val diverged = w != settleSteps(w0, failing, Set(), now)
     val openNow = sockets.keys().filter(s => sockets.get(s).phase == RtOpen)
     val openAfter = w.sk.keys().filter(s => w.sk.get(s).phase == RtOpen)
     // idempotency ghosts, against the reference model recentKeys (not the room's own list)
@@ -521,6 +558,7 @@ module room {
       stepGot' = w.got,
       closedStale' = w.closedStale,
       unsettled' = (unsettled or fx(w.room).length() > 0),
+      roundDiverged' = (roundDiverged or diverged),
       alarmWakes' = if (isAlarm) alarmWakes + 1 else alarmWakes,
       wokeWithSockets' = (wokeWithSockets or (not(awake) and openNow.size() > 0)),
       greetFailedSocks' = w.greetFailed,
@@ -541,7 +579,7 @@ module room {
     keepKeys,
     attempts' = attempts, handled' = handled, stepTargets' = Set(), stepFailed' = Set(),
     stepGot' = Set(), closedStale' = closedStale, alarmWakes' = alarmWakes,
-    wokeWithSockets' = wokeWithSockets, unsettled' = unsettled,
+    wokeWithSockets' = wokeWithSockets, unsettled' = unsettled, roundDiverged' = roundDiverged,
     greetFailedSocks' = greetFailedSocks, syncChangedAlarm' = syncChangedAlarm, rearmedEmpty' = rearmedEmpty,
   }
 
@@ -555,10 +593,10 @@ module room {
     val sk1 = sockets.set(s, { phase: RtOpen, connectedAt: now, lastPong: now })
     // the handler sees the freshly accepted socket
     val r1 = transition(rebuild(sk1, storedAlarm, KeysUnknown, now), Connected(s))
-    val w = settle({ room: r1, sk: sk1, alarm: storedAlarm, keys: storedKeys, attempts: attempts, handled: handled,
-                     targets: Set(), failed: Set(), got: Set(), closedStale: closedStale, later: Set(),
-                     greetFailed: greetFailedSocks },
-                   failing, rejecting, now)
+    val w0: World = { room: r1, sk: sk1, alarm: storedAlarm, keys: storedKeys, attempts: attempts, handled: handled,
+                      targets: Set(), failed: Set(), got: Set(), closedStale: closedStale, later: Set(),
+                      greetFailed: greetFailedSocks }
+    val w = settle(w0, failing, rejecting, now)
     all {
       sockets.get(s).phase == RtUnused,
       sockets' = w.sk, storedAlarm' = w.alarm, attempts' = w.attempts, handled' = w.handled,
@@ -567,6 +605,7 @@ module room {
       syncChangedKeys' = (syncChangedKeys or w.keys != storedKeys),
       stepTargets' = Set(), stepFailed' = w.failed, stepGot' = Set(), closedStale' = w.closedStale,
       unsettled' = (unsettled or fx(w.room).length() > 0),
+      roundDiverged' = (roundDiverged or w != settleSteps(w0, failing, rejecting, now)),
       alarmWakes' = alarmWakes,
       wokeWithSockets' = (wokeWithSockets or (not(awake) and openSockets.size() > 0)),
       greetFailedSocks' = w.greetFailed,
@@ -688,6 +727,7 @@ module room {
     alarmWakes' = 0,
     wokeWithSockets' = false,
     unsettled' = false,
+    roundDiverged' = false,
     greetFailedSocks' = Set(),
     syncChangedAlarm' = false,
     rearmedEmpty' = false,
@@ -752,6 +792,9 @@ module room {
 
   val settles: bool = not(unsettled)
 
+  // settling in rounds is an optimisation only: the same world as one effect at a time
+  val roundsMatchSteps: bool = not(roundDiverged)
+
   val safety: bool = and {
     ignoreNoClientFrames,
     failedSendNoStarve,
@@ -767,6 +810,7 @@ module room {
     staleNeverReceives,
     lazyNeverWakes,
     settles,
+    roundsMatchSteps,
   }
 
   // witnesses: violated by design
@@ -841,4 +885,8 @@ module bugNoRemember {
 
 module bugWipeKeys {
   import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "wipeKeys").*
+}
+
+module bugWholeRound {
+  import room(CLIENT_MODE = "relay", STRATEGY = "alarm", AUTO_CLOSE = true, BUG = "wholeRound").*
 }

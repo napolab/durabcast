@@ -7,6 +7,14 @@
     "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
     "where": "src/broadcast-message.do/room-machine.ts:270:16 { const _exhaustive: never = room; return _exhaustive; } -> {}"
   },
+  "1hqsfm4fbmk": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:544:14 { const _exhaustive: never = event; return _exhaustive; } -> {}"
+  },
+  "1yc8x9iyoat": {
+    "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
+    "where": "src/broadcast-message.do/room-machine.ts:470:16 { const _exhaustive: never = run; return _exhaustive; } -> {}"
+  },
   "hss3pqqlfc": {
     "reason": "exhaustiveness check: the never-typed default branch is unreachable for well-typed input (tsc enforces it)",
     "where": "src/broadcast-message.do/room-machine.ts:244:16 { const _exhaustive: never = room; return _exhaustive; } -> {}"

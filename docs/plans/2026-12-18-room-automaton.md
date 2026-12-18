@@ -352,6 +352,7 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   10 000 would cap a broadcast to a large room). Each step recomputes `fx` and `sent` copies the
   outbox, so one broadcast is O(n²): about 20 ms at 1 000 sockets, 0.4 s at 5 000, 1.6 s at
   10 000 and 21 s at 32 768 (node, unit bench). Needs a decision before release (see T5).
+  **Resolved in §5.7:** settle runs in rounds and folds each round in one pass; O(n).
 - The deprecated `sessions` getter keeps only `OPEN` sockets, like the old set.
 - The config is built from the `AUTO_CLOSE` / `INTERVAL` / `TIMEOUT` getters, not `options`, so
   subclasses that override those getters keep working.
@@ -380,7 +381,8 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
 - Driver: `send` / `close` in `try`; `webSocketError` logs, then dispatches `errored`.
 - `specs/room.qnt` already modelled #24 (`SendFailed`, `Errored`, `upsertClosing`, `closeRt`), so
   it is unchanged.
-- The O(n²) settle cost noted in §5.1 is unchanged and still needs a decision before release.
+- The O(n²) settle cost noted in §5.1 is unchanged and still needs a decision before release
+  (resolved in §5.7).
 
 ## 5.3 T6 as implemented (#22)
 
@@ -465,8 +467,11 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   `5.20260930.1` (bisected); it does not depend on the compatibility date (e2e runs with
   `2024-07-18`). The dev Wrangler moved to `^4.171.0` so that `wrangler types` emits the module;
   the new types made `DurableObjectState` generic, so `ctx` is declared `DurableObjectState<{}>`.
-  Pinned in e2e: after a marked `broadcast` on a stub, an unmarked method and `fetch` on the
-  same stub still run (separate calls are separate RPC sessions).
+  Pinned in e2e: after a marked `broadcast` on a stub, `fetch` on the same stub still runs
+  (separate calls are separate RPC sessions). The test first called the unmarked
+  `isAliveSocket(null)`, which threw inside the object; workerd reported that as an unhandled
+  error and `vitest run` exited 1 although every test passed. No e2e call may throw inside the
+  object; gate on the exit code, not on the pass count.
 - Spec: `Keys = KeysUnknown | KeysStored | KeysUnsaved`, `PublishedOnce`, `Remembered`,
   `Remember`, a durable `storedKeys` (kept by `hibernate`), `KEYS = {1,2,3}` with
   `MAX_KEYS = 2` so eviction happens. Invariants `onceDelivered` (against a reference window
@@ -481,6 +486,37 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
 - Mutator: 100 % on the diff (466 killed, 1 timeout, 6 accepted). `acceptKey` is a conditional
   rather than a switch: with a switch, `case 'unknown'` → `case ''` was an equivalent mutant (the
   `never` default returns the same value).
+
+## 5.7 Review fixes: settle in rounds, key length cap
+
+- **Settle in rounds.** `settle` computes `fx(room)` once, runs the effects in order, and folds
+  their completion events with the machine's new `transitionAll(room, events)`, which equals
+  `events.reduce(transition, room)` but applies each run of consecutive `sent` (or
+  `closeDone`) events in one pass over the outbox (or the conns). A round ends early after a
+  completion that is not `removesOnlyItsEffect` (`sendFailed`, `greetFailed`, or anything that
+  is not a completion): those swap their effect for a close and can change the rest of `fx`
+  (e.g. `[greet, setAlarm]` with a throwing `onConnect` sets no alarm). So the rounds are
+  observably the same as one effect at a time. Tested as tables: `transitionAll` against the
+  fold (hand rows and every transition row's round), and the lemma "a completion that
+  `removesOnlyItsEffect` leaves `fx` minus its effect" along every settle run of the transition
+  table. The bound still counts effects run (`2 * fx(room).length`), checked before each effect.
+- `markClosing` and the lazy sweep take a `Set` of sockets (they were `includes` on arrays, O(n·k)
+  when an alarm or a sweep closes k sockets at once).
+- Cost: `fx` runs 3 times for a broadcast (the bound, one round, the settled check), so one
+  broadcast to 16 000 sockets settles in a few ms (it was 5.7 s); an alarm or a lazy sweep that
+  closes 16 000 sockets too. Pinned in unit tests (fx count, and < 500 ms for three 16 000-socket
+  cases). Each failed send or greet still recomputes `fx` once (O(n) per failure).
+- Spec: `settle` models rounds (a failed send or greet ends the round), `settleSteps` keeps the
+  one-step reference, and the ghost `roundDiverged` compares the two worlds after every handler.
+  Invariant `roundsMatchSteps` (in `safety`); bug `wholeRound` (the round does not end at a
+  failure) violates it. 26 verdicts, all as expected.
+- **Key length.** `MAX_IDEMPOTENCY_KEY_LENGTH = 128` (UTF-16 units): 256 keys × 128 units ×
+  2 bytes = 64 KiB, under the 128 KiB value limit of a KV-backed object (Miniflare does not
+  enforce it). `checkIdempotencyKey` throws `IdempotencyKeyTooLongError` (a `TypeError`);
+  `broadcast` calls it before the storage read, so a longer key throws synchronously and
+  nothing is sent or stored. Before, the put (not awaited) failed after the sends, only logged,
+  and the keys silently stopped being remembered. The example Worker answers 400 to a longer
+  `Idempotency-Key` header.
 
 ## 6. Open decisions for the user
 

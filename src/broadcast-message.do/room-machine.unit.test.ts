@@ -20,6 +20,7 @@ import {
   isStale,
   lastSeenOf,
   rebuild,
+  removesOnlyItsEffect,
   settle,
   toRoomConfig,
 } from './room-machine';
@@ -1115,7 +1116,6 @@ describe('settle scales with the room', () => {
     });
     expect(delivered.size).toBe(12_000);
     expect(settled).toEqual(live(conns, [], armed(1)));
-    // settle is O(n²) (plan §5.1): about 2.5 s here, more under mutator's instrumentation
   }, 60_000);
 
   // The bound is 2 * fx(room).length, read from the room settle starts from: a run that never
@@ -1192,15 +1192,23 @@ describe('settle scales with the room', () => {
       room: live([open('a'), open('b')], [to('a', '1'), to('b', '2')], UNKNOWN),
       expected: ['send', 'close', 'send', 'close'],
     },
-  ])('by default allows two steps per send: $name', ({ room, expected }) => {
+    {
+      // fx was [send, send, setAlarm]: each failure ends the round, so its close runs before
+      // the next send, and once every conn is closing no alarm is set
+      name: 'every send fails on a room without an alarm',
+      room: live([open('a'), open('b')], [to('a', '1'), to('b', '2')], NONE),
+      expected: ['send', 'close', 'send', 'close'],
+      settled: idle(NONE),
+    },
+  ])('by default allows two steps per send: $name', ({ room, expected, settled = idle(UNKNOWN) }) => {
     const machine = createRoomMachine<S>(alarmConfig);
     const ran: RoomEffect<S>['kind'][] = [];
-    const settled = settle(room, machine, (effect) => {
+    const room1 = settle(room, machine, (effect) => {
       ran.push(effect.kind);
       return failSends(effect);
     });
     expect(ran).toEqual(expected);
-    expect(settled).toEqual(idle(UNKNOWN));
+    expect(room1).toEqual(settled);
   });
 
   // A throwing onConnect swaps its greet for a close (#26), like a failed send.
@@ -1220,6 +1228,14 @@ describe('settle scales with the room', () => {
       run: failGreets,
       expected: ['greet', 'close'],
       settled: idle(armed(1), 100),
+    },
+    {
+      // fx was [greet, setAlarm]; the failure ends the round, and then nobody needs an alarm
+      name: 'onConnect throws on a room without an alarm: no alarm is set',
+      from: idle(NONE, 100),
+      run: failGreets,
+      expected: ['greet', 'close'],
+      settled: idle(NONE, 100),
     },
   ])('connected on an idle room runs: $name', ({ from, run, expected, settled }) => {
     const machine = createRoomMachine<S>(alarmConfig);
@@ -1430,4 +1446,265 @@ describe('idempotency key length', () => {
     expect(error.name).toBe('IdempotencyKeyTooLongError');
     expect(error.length).toBe(129);
   });
+});
+
+// settle runs fx(room) in rounds: it computes fx once, runs the effects in order and folds
+// their completion events with transitionAll. That equals running fx(room)[0] one step at a
+// time (specs/room.qnt: roundsMatchSteps) because every completion but a failed send or greet
+// removes exactly its own effect; those two end the round.
+describe('settle in rounds', () => {
+  const runs = [
+    { name: 'complete', run: complete },
+    { name: 'failSends', run: failSends },
+    { name: 'failGreets', run: failGreets },
+  ];
+
+  it.each<{ event: RoomEvent<S>; expected: boolean }>([
+    { event: { kind: 'sent', socket: 'a' }, expected: true },
+    { event: { kind: 'greeted', socket: 'a' }, expected: true },
+    { event: { kind: 'closeDone', socket: 'a' }, expected: true },
+    { event: { kind: 'remembered' }, expected: true },
+    { event: { kind: 'alarmSet', at: 1 }, expected: true },
+    { event: { kind: 'sendFailed', socket: 'a' }, expected: false },
+    { event: { kind: 'greetFailed', socket: 'a' }, expected: false },
+    // not completions: an effect never yields them, so settle ends the round to be safe
+    { event: { kind: 'connected', socket: 'a', uid: 'ua' }, expected: false },
+    { event: { kind: 'published', data: 'x', target: everyone }, expected: false },
+    { event: { kind: 'publishedOnce', data: 'x', target: everyone, key: 'k' }, expected: false },
+    { event: { kind: 'clientMessage', socket: 'a', data: 'x' }, expected: false },
+    { event: { kind: 'peerClosed', socket: 'a', code: 1000, reason: '' }, expected: false },
+    { event: { kind: 'errored', socket: 'a' }, expected: false },
+    { event: { kind: 'alarmFired' }, expected: false },
+  ])('removesOnlyItsEffect($event.kind) is $expected', ({ event, expected }) => {
+    expect(removesOnlyItsEffect(event)).toBe(expected);
+  });
+
+  // the lemma the rounds rely on, along every settle run of the transition table
+  it.each(rows)(
+    'a completion that removesOnlyItsEffect leaves the rest of fx, after: $name',
+    ({ config = alarmConfig, from, event }) => {
+      const { transition, fx } = createRoomMachine<S>(config);
+      for (const { run } of runs) {
+        let room = transition(from, event);
+        for (let step = 0; step < 100; step++) {
+          const [effect, ...rest] = fx(room);
+          if (effect === undefined) break;
+          const completion = run(effect);
+          room = transition(room, completion);
+          if (removesOnlyItsEffect(completion)) expect(fx(room)).toEqual(rest);
+        }
+        expect(fx(room)).toEqual([]);
+      }
+    },
+  );
+
+  it.each(rows)(
+    'transitionAll equals folding transition over a round, after: $name',
+    ({ config = alarmConfig, from, event }) => {
+      const { transition, transitionAll, fx } = createRoomMachine<S>(config);
+      const room = transition(from, event);
+      for (const { run } of runs) {
+        const events = fx(room).map(run);
+        expect(transitionAll(room, events)).toEqual(events.reduce(transition, room));
+      }
+    },
+  );
+
+  it.each<{ name: string; config?: RoomConfig; from: Room<S>; events: RoomEvent<S>[] }>([
+    { name: 'no events', from: live([open('a')], [to('a', '1')]), events: [] },
+    {
+      name: 'sent twice to one socket removes its first two deliveries, in order',
+      from: live([open('a'), open('b')], [to('a', '1'), to('b', '1'), to('a', '2'), to('a', '3')]),
+      events: [
+        { kind: 'sent', socket: 'a' },
+        { kind: 'sent', socket: 'a' },
+      ],
+    },
+    {
+      name: 'sent out of outbox order',
+      from: live([open('a'), open('b')], [to('a', '1'), to('b', '1'), to('a', '2')]),
+      events: [
+        { kind: 'sent', socket: 'b' },
+        { kind: 'sent', socket: 'a' },
+      ],
+    },
+    {
+      name: 'sent to a socket without a delivery removes nothing',
+      from: live([open('a')], [to('a', '1')]),
+      events: [
+        { kind: 'sent', socket: 'z' },
+        { kind: 'sent', socket: 'a' },
+        { kind: 'sent', socket: 'a' },
+      ],
+    },
+    {
+      name: 'closeDone of every conn empties the room; later completions keep it idle',
+      from: live([stale('a'), stale('b')], [], armed(1)),
+      events: [
+        { kind: 'closeDone', socket: 'a' },
+        { kind: 'closeDone', socket: 'b' },
+        { kind: 'closeDone', socket: 'a' },
+        { kind: 'sent', socket: 'a' },
+        { kind: 'alarmSet', at: 7 },
+      ],
+    },
+    {
+      name: 'closeDone drops the deliveries of that socket only',
+      from: live([open('a'), closing('b', FAULT), open('c')], [to('a', '1'), to('b', '1'), to('c', '1')]),
+      events: [
+        { kind: 'closeDone', socket: 'b' },
+        { kind: 'closeDone', socket: 'z' },
+        { kind: 'sent', socket: 'c' },
+      ],
+    },
+    {
+      name: 'idle: sent and closeDone runs are the same room',
+      from: idle(armed(1)),
+      events: [
+        { kind: 'sent', socket: 'a' },
+        { kind: 'closeDone', socket: 'a' },
+      ],
+    },
+    {
+      name: 'a mixed round: remembered, sends, a failure, the alarm',
+      from: live(
+        [open('a'), open('b'), open('c')],
+        [to('a', '1'), to('b', '1'), to('c', '1')],
+        NONE,
+        100,
+        unsaved('k'),
+      ),
+      events: [
+        { kind: 'remembered' },
+        { kind: 'sent', socket: 'a' },
+        { kind: 'sendFailed', socket: 'b' },
+        { kind: 'sent', socket: 'b' },
+        { kind: 'sent', socket: 'c' },
+        { kind: 'alarmSet', at: 130 },
+      ],
+    },
+    {
+      // runs are only ever joined with the run right before them: the second sent must not
+      // be folded before the publish that enqueued the delivery it removes
+      name: 'sent runs separated by another event apply in order',
+      from: live([open('a')], [to('a', '1')], NONE, 100, unsaved('k')),
+      events: [
+        { kind: 'remembered' },
+        { kind: 'sent', socket: 'a' },
+        { kind: 'published', data: '2', target: everyone },
+        { kind: 'sent', socket: 'a' },
+      ],
+    },
+    {
+      name: 'greeted, then closeDone and sent alternating',
+      from: live([greeting('a'), closing('b', FAULT), open('c')], [to('c', '1'), to('c', '2')]),
+      events: [
+        { kind: 'greeted', socket: 'a' },
+        { kind: 'sent', socket: 'c' },
+        { kind: 'closeDone', socket: 'b' },
+        { kind: 'sent', socket: 'c' },
+        { kind: 'closeDone', socket: 'c' },
+      ],
+    },
+  ])('transitionAll equals folding transition: $name', ({ config = alarmConfig, from, events }) => {
+    const { transition, transitionAll } = createRoomMachine<S>(config);
+    expect(transitionAll(from, events)).toEqual(events.reduce(transition, from));
+  });
+
+  it('returns the same room for no events', () => {
+    const { transitionAll } = createRoomMachine<S>(alarmConfig);
+    const room = live([open('a')], [to('a', '1')]);
+    expect(transitionAll(room, [])).toBe(room);
+  });
+
+  it('runs a whole round before folding it: every send runs before any completion is applied', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const room = live([open('a'), open('b')], [to('a', '1'), to('b', '2')], armed(1));
+    const seen: Room<S>[] = [];
+    const counting = {
+      ...machine,
+      transitionAll: (r: Room<S>, events: readonly RoomEvent<S>[]) => {
+        seen.push(r);
+        return machine.transitionAll(r, events);
+      },
+    };
+    expect(settle(room, counting, complete)).toEqual(live([open('a'), open('b')], [], armed(1)));
+    expect(seen).toEqual([room]);
+  });
+});
+
+// Rounds keep settle linear in the room: fx runs a constant number of times, and a round of
+// n completions is folded in one pass. Before, settle recomputed fx after every effect and
+// copied the outbox on every `sent`: O(n²), seconds for 16 000 sockets.
+describe('settle is linear in the room', () => {
+  const N = 16_000;
+  const conns = (make: (socket: S) => Conn<S>) =>
+    Array.from({ length: N }, (_, i) => make(`s${i}`)) as unknown as [Conn<S>, ...Conn<S>[]];
+  const timed = <T>(f: () => T): { result: T; ms: number } => {
+    const start = performance.now();
+    const result = f();
+    return { result, ms: performance.now() - start };
+  };
+
+  it('computes fx three times for a broadcast to 16 000 sockets (bound, round, settled)', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    let calls = 0;
+    const counting = {
+      ...machine,
+      fx: (room: Room<S>) => {
+        calls++;
+        return machine.fx(room);
+      },
+    };
+    const room = machine.transition(live(conns(open), [], armed(1)), {
+      kind: 'published',
+      data: 'x',
+      target: everyone,
+    });
+    settle(room, counting, complete);
+    expect(calls).toBe(3);
+  });
+
+  it.each<{ name: string; config: RoomConfig; from: Room<S>; event: RoomEvent<S>; settled: Room<S> }>([
+    {
+      name: 'a broadcast to 16 000 open sockets',
+      config: alarmConfig,
+      from: live(conns(open), [], armed(1)),
+      event: { kind: 'published', data: 'x', target: everyone },
+      settled: live(conns(open), [], armed(1)),
+    },
+    {
+      name: 'an alarm that closes 16 000 stale sockets',
+      config: alarmConfig,
+      from: live(
+        conns((socket) => open(socket, 0)),
+        [],
+        NONE,
+        100,
+      ),
+      event: { kind: 'alarmFired' },
+      settled: idle(NONE, 100),
+    },
+    {
+      name: 'a lazy broadcast that sweeps 16 000 stale sockets',
+      config: lazyConfig,
+      from: live(
+        conns((socket) => open(socket, 0)),
+        [],
+        NONE,
+        100,
+      ),
+      event: { kind: 'published', data: 'x', target: everyone },
+      settled: idle(NONE, 100),
+    },
+  ])(
+    'settles $name in under 500 ms',
+    ({ config, from, event, settled }) => {
+      const machine = createRoomMachine<S>(config);
+      const { result, ms } = timed(() => settle(machine.transition(from, event), machine, complete));
+      expect(result).toEqual(settled);
+      expect(ms).toBeLessThan(500);
+    },
+    60_000,
+  );
 });

@@ -132,6 +132,9 @@ export type Snapshot<S> = {
 
 export type RoomMachine<S> = {
   readonly transition: (room: Room<S>, event: RoomEvent<S>) => Room<S>;
+  // events.reduce(transition, room), in one pass over the room for each run of consecutive
+  // `sent` or `closeDone` events: settle folds a whole round of completions with it
+  readonly transitionAll: (room: Room<S>, events: readonly RoomEvent<S>[]) => Room<S>;
   readonly fx: (room: Room<S>) => readonly RoomEffect<S>[];
 };
 
@@ -222,11 +225,12 @@ const enqueue = <S>(room: Live<S>, targets: readonly Conn<S>[], data: Data): Roo
   outbox: [...room.outbox, ...targets.map((conn) => ({ socket: conn.socket, data }))],
 });
 
-const markClosing = <S>(room: Live<S>, closing: readonly S[], cause: CloseCause): Room<S> =>
+// Sets, not arrays: an alarm or a lazy sweep may close every socket of a large room at once.
+const markClosing = <S>(room: Live<S>, closing: ReadonlySet<S>, cause: CloseCause): Room<S> =>
   roomOf(
     room,
-    room.conns.map((conn) => (closing.includes(conn.socket) ? { ...conn, phase: { kind: 'closing', cause } } : conn)),
-    room.outbox.filter((delivery) => !closing.includes(delivery.socket)),
+    room.conns.map((conn) => (closing.has(conn.socket) ? { ...conn, phase: { kind: 'closing', cause } } : conn)),
+    room.outbox.filter((delivery) => !closing.has(delivery.socket)),
   );
 
 // webSocketClose / webSocketError: the runtime no longer lists the socket, so the rebuilt room
@@ -249,16 +253,41 @@ const upsertClosing = <S>(
   );
 };
 
-const drop = <S>(room: Live<S>, socket: S): Room<S> =>
+// closeDone of each of `sockets`: their conns and deliveries leave the room
+const drop = <S>(room: Live<S>, sockets: ReadonlySet<S>): Room<S> =>
   roomOf(
     room,
-    room.conns.filter((conn) => conn.socket !== socket),
-    room.outbox.filter((delivery) => delivery.socket !== socket),
+    room.conns.filter((conn) => !sockets.has(conn.socket)),
+    room.outbox.filter((delivery) => !sockets.has(delivery.socket)),
   );
 
-const removeFirstDelivery = <S>(outbox: readonly Delivery<S>[], socket: S): readonly Delivery<S>[] => {
-  const index = outbox.findIndex((delivery) => delivery.socket === socket);
-  return index === -1 ? outbox : [...outbox.slice(0, index), ...outbox.slice(index + 1)];
+// sent for each of `sockets` (one per send): the first delivery to that socket leaves the outbox
+// per event, as one event at a time would remove it, in one pass
+const removeFirstDeliveries = <S>(outbox: readonly Delivery<S>[], sockets: readonly S[]): readonly Delivery<S>[] => {
+  const counts = new Map<S, number>();
+  for (const socket of sockets) counts.set(socket, (counts.get(socket) ?? 0) + 1);
+  return outbox.filter((delivery) => {
+    const count = counts.get(delivery.socket) ?? 0;
+    if (count === 0) return true;
+    counts.set(delivery.socket, count - 1);
+    return false;
+  });
+};
+
+// transitionAll's grouping: consecutive `sent` / `closeDone` events, one run per kind change
+type Run<S> =
+  | { readonly kind: 'sent' | 'closeDone'; readonly sockets: S[] }
+  | { readonly kind: 'one'; readonly event: RoomEvent<S> };
+
+const runsOf = <S>(events: readonly RoomEvent<S>[]): readonly Run<S>[] => {
+  const runs: Run<S>[] = [];
+  for (const event of events) {
+    const last = runs.at(-1);
+    if (event.kind !== 'sent' && event.kind !== 'closeDone') runs.push({ kind: 'one', event });
+    else if (last !== undefined && last.kind === event.kind) last.sockets.push(event.socket);
+    else runs.push({ kind: event.kind, sockets: [event.socket] });
+  }
+  return runs;
 };
 
 export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
@@ -269,17 +298,19 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
   // within the same dispatch), a closing one keeps its cause. Nothing stale: the same room.
   const sweep = (room: Live<S>): Live<S> => {
     if (autoClose.kind !== 'lazy') return room;
-    const swept = room.conns
-      .filter((conn) => isOpen(conn) && isStale(conn, room.now, autoClose.timeout))
-      .map((conn) => conn.socket);
-    if (swept.length === 0) return room;
+    const swept = new Set(
+      room.conns
+        .filter((conn) => isOpen(conn) && isStale(conn, room.now, autoClose.timeout))
+        .map((conn) => conn.socket),
+    );
+    if (swept.size === 0) return room;
     const close = (conn: Conn<S>): Conn<S> =>
-      swept.includes(conn.socket) ? { ...conn, phase: { kind: 'closing', cause: { kind: 'stale' } } } : conn;
+      swept.has(conn.socket) ? { ...conn, phase: { kind: 'closing', cause: { kind: 'stale' } } } : conn;
     const [first, ...rest] = room.conns;
     return {
       ...room,
       conns: [close(first), ...rest.map(close)],
-      outbox: room.outbox.filter((delivery) => !swept.includes(delivery.socket)),
+      outbox: room.outbox.filter((delivery) => !swept.has(delivery.socket)),
     };
   };
 
@@ -363,7 +394,7 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
       // conn keeps its first cause, and a socket that is gone is not brought back
       case 'greetFailed':
         return room.conns.some((conn) => conn.socket === event.socket && conn.phase.kind !== 'closing')
-          ? markClosing(room, [event.socket], { kind: 'fault' })
+          ? markClosing(room, new Set([event.socket]), { kind: 'fault' })
           : room;
       case 'published':
         return publish(room, event.data, event.target);
@@ -382,11 +413,11 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
         return clientMessages === 'relay' ? enqueue(swept, swept.conns.filter(isOpen), event.data) : swept;
       }
       case 'sent':
-        return { ...room, outbox: removeFirstDelivery(room.outbox, event.socket) };
+        return { ...room, outbox: removeFirstDeliveries(room.outbox, [event.socket]) };
       // a failed send closes that socket (1011); the deliveries to the others stay (#24)
       case 'sendFailed':
         return room.conns.some((conn) => conn.socket === event.socket)
-          ? markClosing(room, [event.socket], { kind: 'fault' })
+          ? markClosing(room, new Set([event.socket]), { kind: 'fault' })
           : room;
       case 'peerClosed':
         return upsertClosing(room, room.conns, room.outbox, event.socket, {
@@ -397,16 +428,12 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
       case 'errored':
         return upsertClosing(room, room.conns, room.outbox, event.socket, { kind: 'fault' });
       case 'closeDone':
-        return drop(room, event.socket);
+        return drop(room, new Set([event.socket]));
       // only the alarm strategy sweeps here; with 'lazy' or 'off' an alarm is the subclass's own
       case 'alarmFired': {
         if (autoClose.kind !== 'alarm') return room;
         const stale = room.conns.filter((conn) => isOpen(conn) && isStale(conn, room.now, autoClose.timeout));
-        return markClosing(
-          room,
-          stale.map((conn) => conn.socket),
-          { kind: 'stale' },
-        );
+        return markClosing(room, new Set(stale.map((conn) => conn.socket)), { kind: 'stale' });
       }
       case 'alarmSet':
         return { ...room, alarm: { kind: 'armed', at: event.at } };
@@ -429,6 +456,26 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
       }
     }
   };
+
+  // A run of consecutive `sent` (or `closeDone`) events is applied at once: the same room as
+  // one at a time (an idle room stays the same), in one pass instead of one per event.
+  const applyRun = (room: Room<S>, run: Run<S>): Room<S> => {
+    switch (run.kind) {
+      case 'one':
+        return transition(room, run.event);
+      case 'sent':
+        return room.kind === 'live' ? { ...room, outbox: removeFirstDeliveries(room.outbox, run.sockets) } : room;
+      case 'closeDone':
+        return room.kind === 'live' ? drop(room, new Set(run.sockets)) : room;
+      default: {
+        const _exhaustive: never = run;
+        return _exhaustive;
+      }
+    }
+  };
+
+  const transitionAll = (room: Room<S>, events: readonly RoomEvent<S>[]): Room<S> =>
+    runsOf(events).reduce(applyRun, room);
 
   const remembers = (recent: RecentKeys): RoomEffect<S>[] =>
     recent.kind === 'unsaved' ? [{ kind: 'remember', keys: recent.keys }] : [];
@@ -468,7 +515,37 @@ export const createRoomMachine = <S>(config: RoomConfig): RoomMachine<S> => {
     }
   };
 
-  return { transition, fx };
+  return { transition, transitionAll, fx };
+};
+
+// A completion that removes exactly its own effect from fx(room) and changes no other (the
+// "settles in rounds" table tests check it along every run): settle may run the rest of a
+// round without recomputing fx. A failed send or greet swaps its effect for a close and can
+// change the others (e.g. no alarm once every conn is closing), so it ends the round; so does
+// anything that is not a completion.
+export const removesOnlyItsEffect = <S>(event: RoomEvent<S>): boolean => {
+  switch (event.kind) {
+    case 'sent':
+    case 'greeted':
+    case 'closeDone':
+    case 'remembered':
+    case 'alarmSet':
+      return true;
+    case 'sendFailed':
+    case 'greetFailed':
+    case 'connected':
+    case 'published':
+    case 'publishedOnce':
+    case 'clientMessage':
+    case 'peerClosed':
+    case 'errored':
+    case 'alarmFired':
+      return false;
+    default: {
+      const _exhaustive: never = event;
+      return _exhaustive;
+    }
+  }
 };
 
 export class RoomDidNotSettleError extends Error {
@@ -478,14 +555,21 @@ export class RoomDidNotSettleError extends Error {
   }
 }
 
-// The driver loop: run the first pending effect, feed its completion event back, until `fx`
-// is empty. Every completion event removes its own effect (`remembered` removes `remember`).
-// It adds none, except that
-// `sendFailed` swaps its `send` for one `close` of that socket (#24) and `greetFailed` swaps
-// its `greet` for one `close` (#26). So a room settles within `2 * fx(room).length` steps
-// (see the "settles" table tests); the bound, sized to the room, only turns a modelling bug
-// into an error, which the driver logs. Never a constant: a fixed cap would stop a broadcast
-// to a room larger than it mid-delivery (specs/room.qnt: bugFixedBound).
+// The driver loop, in rounds: compute fx(room) once, run its effects in order, and fold their
+// completion events with transitionAll; recompute fx when the round is used up, or right after
+// a completion that does not just remove its own effect (a failed send or greet). Stop when fx
+// is empty. That is the same as running fx(room)[0] one step at a time (specs/room.qnt:
+// roundsMatchSteps), but fx runs a constant number of times per event instead of once per
+// effect, so a broadcast costs O(n) in the room's size, not O(n²). (Each failed send or greet
+// still costs one more fx.)
+//
+// Every completion event removes its own effect (`remembered` removes `remember`). It adds
+// none, except that `sendFailed` swaps its `send` for one `close` of that socket (#24) and
+// `greetFailed` swaps its `greet` for one `close` (#26). So a room settles within
+// `2 * fx(room).length` effects run (see the "settles" table tests); the bound, sized to the
+// room, only turns a modelling bug into an error, which the driver logs. Never a constant: a
+// fixed cap would stop a broadcast to a room larger than it mid-delivery (specs/room.qnt:
+// bugFixedBound).
 export const settle = <S>(
   room: Room<S>,
   machine: RoomMachine<S>,
@@ -493,10 +577,18 @@ export const settle = <S>(
   maxSteps = 2 * machine.fx(room).length,
 ): Room<S> => {
   let current = room;
-  for (let step = 0; ; step++) {
-    const [effect] = machine.fx(current);
-    if (effect === undefined) return current;
-    if (step >= maxSteps) throw new RoomDidNotSettleError(maxSteps);
-    current = machine.transition(current, run(effect));
+  let steps = 0;
+  for (;;) {
+    const round = machine.fx(current);
+    if (round.length === 0) return current;
+    const events: RoomEvent<S>[] = [];
+    for (const effect of round) {
+      if (steps >= maxSteps) throw new RoomDidNotSettleError(maxSteps);
+      steps++;
+      const event = run(effect);
+      events.push(event);
+      if (!removesOnlyItsEffect(event)) break;
+    }
+    current = machine.transitionAll(current, events);
   }
 };

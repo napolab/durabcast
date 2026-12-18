@@ -218,8 +218,9 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
     };
   }
 
-  // One synchronous loop for every handler: rebuild, apply the event, run fx to a fixpoint.
-  // Nothing is awaited in between, so no other event can observe a half-settled room.
+  // One synchronous loop for every handler: rebuild, apply the event, run fx to a fixpoint
+  // (in rounds, linear in the room's size). Nothing is awaited in between, so no other event
+  // can observe a half-settled room.
   // The settle bound (2 * fx(room).length) grows with the room; hitting it means a modelling
   // bug, which is logged rather than thrown out of an RPC or a WebSocket handler. Every effect
   // already run stays done, and the next event rebuilds the room from the runtime.

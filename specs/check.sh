@@ -31,6 +31,7 @@ check violation bugOneStep settles
 check violation bugNoDedup onceDelivered
 check violation bugNoRemember onceDelivered
 check violation bugWipeKeys syncLeavesKeys
+check violation bugWholeRound roundsMatchSteps
 for w in witnessFailWithDelivery witnessStaleClosed witnessWakeWithSockets witnessClientRelayed witnessAlarmSendsToStale witnessLateGreetFailure witnessDuplicateSuppressed witnessKeyEvicted; do
   check violation correctRelayAlarm "$w"
 done
