@@ -48,10 +48,11 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
 
   /**
    * @deprecated The connection set is no longer mirrored in memory (#25): it is
-   * `this.ctx.getWebSockets()`, read on every event. This getter returns a fresh copy of it.
+   * `this.ctx.getWebSockets()`, read on every event. This getter returns a fresh set of its
+   * open sockets (a socket the server has closed is listed by the runtime until the peer acks).
    */
   protected get sessions(): Set<WebSocket> {
-    return new Set(this.ctx.getWebSockets());
+    return new Set(this.ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN));
   }
   private app = createApp({
     createRoom: this.createRoom.bind(this),

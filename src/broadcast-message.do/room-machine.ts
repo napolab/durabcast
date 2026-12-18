@@ -285,13 +285,15 @@ export class RoomDidNotSettleError extends Error {
 }
 
 // The driver loop: run the first pending effect, feed its completion event back, until `fx`
-// is empty. Every completion event removes its effect, so this terminates (see the
-// "settles" table test); the bound only turns a modelling bug into an error.
+// is empty. Every completion event removes its own effect and adds none, except that a room
+// emptied by `closeDone` may then owe one `deleteAlarm`. So a room settles within
+// `fx(room).length + 1` steps (see the "settles" table test); the bound, sized to the room,
+// only turns a modelling bug into an error.
 export const settle = <S>(
   room: Room<S>,
   machine: RoomMachine<S>,
   run: (effect: RoomEffect<S>) => RoomEvent<S>,
-  maxSteps = 10_000,
+  maxSteps = machine.fx(room).length + 1,
 ): Room<S> => {
   let current = room;
   for (let step = 0; ; step++) {

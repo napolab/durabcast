@@ -335,9 +335,13 @@ T3 and T4 landed together. Differences from §2 that later tasks build on:
   existing e2e case mocks an auto-response older than `connectedAt`. Identical in production.
 - `webSocketMessage` still calls `this.broadcast(message)`; the `clientMessage` row exists and is
   table-tested, but the driver uses it only from T6.
-- The driver loop is the pure `settle(room, machine, run, maxSteps = 10_000)` in `room-machine.ts`;
+- The driver loop is the pure `settle(room, machine, run, maxSteps = fx(room).length + 1)` in `room-machine.ts`;
   `dispatch` in `index.ts` is `settle(transition(rebuild(snapshot(alarm)), event), machine, run)`.
-  The effect-order test is a unit test on `settle`.
+  The effect-order test is a unit test on `settle`. The bound is sized to the room (a fixed
+  10 000 would cap a broadcast to a large room). Each step recomputes `fx` and `sent` copies the
+  outbox, so one broadcast is O(n²): about 20 ms at 1 000 sockets, 0.4 s at 5 000, 1.6 s at
+  10 000 and 21 s at 32 768 (node, unit bench). Needs a decision before release (see T5).
+- The deprecated `sessions` getter keeps only `OPEN` sockets, like the old set.
 - The config is built from the `AUTO_CLOSE` / `INTERVAL` / `TIMEOUT` getters, not `options`, so
   subclasses that override those getters keep working.
 - Pinned in workerd (e2e): inside `webSocketClose` the socket is `CLOSING` and no longer listed by

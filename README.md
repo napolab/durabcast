@@ -480,7 +480,7 @@ These protected methods and fields are available within any class that extends `
 - **`INTERVAL`**: Returns the value of `options.interval`, defaulting to `30000` (30 seconds) if not set.
 - **`TIMEOUT`**: Returns the value of `options.timeout`, defaulting to `60000` (60 seconds) if not set.
 - **`REQUEST_RESPONSE_PAIR`**: Returns a `WebSocketRequestResponsePair` object using the `options.requestResponsePair` values, defaulting to `'ping'` and `'pong'` if not set.
-- **`sessions`** *(deprecated)*: A copy of `this.ctx.getWebSockets()` as a `Set`. The connection set is no longer kept in memory: every event rebuilds the room from `ctx.getWebSockets()`, the socket attachments and storage, so it survives hibernation. Read `this.ctx.getWebSockets()` directly instead. Because `sessions` is now a getter, a subclass that redeclares it as a field (`protected sessions = new Set()`) no longer compiles (TS2610): remove that line.
+- **`sessions`** *(deprecated)*: A `Set` of the open sockets in `this.ctx.getWebSockets()`. The connection set is no longer kept in memory: every event rebuilds the room from `ctx.getWebSockets()`, the socket attachments and storage, so it survives hibernation. Read `this.ctx.getWebSockets()` directly instead. Because `sessions` is now a getter, a subclass that redeclares it as a field (`protected sessions = new Set()`) no longer compiles (TS2610): remove that line.
 
 ### Example
 

@@ -564,6 +564,12 @@ describe('BroadcastMessage room state is rebuilt per event (#25)', () => {
 
       expect(instance.sessions).toEqual(new Set(state.getWebSockets()));
       expect(instance.sessions.size).toBe(2);
+
+      // a socket the server closed stays listed (CLOSING) until the peer acks, but is no session
+      pair[1].close(1000, 'done');
+      expect(state.getWebSockets()).toContain(pair[1]);
+      expect(instance.sessions.size).toBe(1);
+      expect(instance.sessions.has(pair[1])).toBe(false);
     });
   });
 });

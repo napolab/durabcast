@@ -416,7 +416,38 @@ describe('settle (driver loop)', () => {
     const room = live([open('a')], [to('a', '1')], armed(1));
     const run = () => ({ kind: 'alarmFired' }) as const;
     expect(() => settle(room, machine, run)).toThrow(RoomDidNotSettleError);
-    expect(() => settle(room, machine, run)).toThrow('room did not settle within 10000 effects');
+    expect(() => settle(room, machine, run)).toThrow('room did not settle within 2 effects');
     expect(new RoomDidNotSettleError(1).name).toBe('RoomDidNotSettleError');
+  });
+});
+
+describe('settle scales with the room', () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => open(`s${i}`)) as unknown as [Conn<S>, ...Conn<S>[]];
+
+  it('delivers to more than 10 000 sockets without a step bound error', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const room = machine.transition(live(many(10_001), [], armed(1)), {
+      kind: 'published',
+      data: 'x',
+      target: everyone,
+    });
+    let sends = 0;
+    settle(room, machine, (effect) => {
+      if (effect.kind === 'send') sends++;
+      return complete(effect);
+    });
+    expect(sends).toBe(10_001);
+  });
+
+  it('by default allows one step per pending effect plus the deleteAlarm of a room that empties', () => {
+    const machine = createRoomMachine<S>(alarmConfig);
+    const room = live([stale('a'), stale('b')], [], armed(1));
+    const ran: RoomEffect<S>['kind'][] = [];
+    const settled = settle(room, machine, (effect) => {
+      ran.push(effect.kind);
+      return complete(effect);
+    });
+    expect(ran).toEqual(['close', 'close', 'deleteAlarm']);
+    expect(settled).toEqual(idle(NONE));
   });
 });
