@@ -1,4 +1,4 @@
-import { messageDigest, scopedIdempotencyKey } from './message-digest';
+import { checkBroadcastMessage, messageDigest, scopedIdempotencyKey } from './message-digest';
 
 // Known vectors (computed with `shasum -a 256` / node:crypto, not WebCrypto): SHA-256 of a
 // one-byte tag ('s' for a string, 'b' for an ArrayBuffer) and the message bytes.
@@ -36,12 +36,74 @@ describe('messageDigest', () => {
     expect(await messageDigest(new Uint8Array(bytes).buffer)).toBe(expected);
   });
 
+  // A view (TypedArray, DataView) is sent as the bytes it covers, so its digest is the digest
+  // of those bytes as an ArrayBuffer. Copying it element by element (new Uint8Array(view))
+  // would truncate each element to 8 bits: Uint16Array([0x100]) and Uint16Array([0x200]) would
+  // collide, and the second would be dropped as a duplicate instead of a conflict.
+  it.each([
+    { name: 'Uint16Array([0x100])', view: new Uint16Array([0x100]) },
+    { name: 'Uint16Array([0x200])', view: new Uint16Array([0x200]) },
+    { name: 'Float32Array([1.5])', view: new Float32Array([1.5]) },
+    { name: 'Float32Array([1.2])', view: new Float32Array([1.2]) },
+    { name: 'a Uint8Array', view: new Uint8Array([0, 1, 15, 16, 255]) },
+    {
+      name: 'a subarray (offset into a larger buffer)',
+      view: new Uint8Array([9, 9, 0, 1, 15, 16, 255, 9]).subarray(2, 7),
+    },
+    { name: 'a DataView over part of a buffer', view: new DataView(new Uint8Array([9, 1, 2, 3, 9]).buffer, 1, 3) },
+  ])('a view: the digest of the bytes it covers, as an ArrayBuffer: $name', async ({ view }) => {
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice().buffer;
+    expect(await messageDigest(view)).toBe(await messageDigest(bytes));
+  });
+
+  it.each([
+    { name: 'Uint16Array 0x100 vs 0x200', a: new Uint16Array([0x100]), b: new Uint16Array([0x200]) },
+    { name: 'Float32Array 1.5 vs 1.2', a: new Float32Array([1.5]), b: new Float32Array([1.2]) },
+  ])('views with different bytes differ: $name', async ({ a, b }) => {
+    expect(await messageDigest(a)).not.toBe(await messageDigest(b));
+  });
+
+  // a known vector: the subarray [0, 1, 15, 16, 255] has the ArrayBuffer vector above
+  it('a subarray view: SHA-256 of "b" and the bytes it covers', async () => {
+    const view = new Uint8Array([7, 0, 1, 15, 16, 255, 7]).subarray(1, 6);
+    expect(await messageDigest(view)).toBe('3482199f0515a6a2a092474a275bc3a3869044e850bacb0af8efd6dbccaea2fb');
+  });
+
   // the tag keeps a text and a binary frame with the same bytes apart: they reach the client
   // as different messages, so the same key with the other one is a conflict
   it('the same bytes as text and as binary differ', async () => {
     const text = 'abc';
     const binary = new TextEncoder().encode(text).buffer;
     expect(await messageDigest(text)).not.toBe(await messageDigest(binary));
+  });
+});
+
+// Over RPC a message has no static type: an array or a plain object would reach the digest
+// (and be copied lossily). A keyed broadcast refuses anything but a string, an ArrayBuffer or
+// a view, before it reads storage.
+describe('checkBroadcastMessage', () => {
+  it.each([
+    { name: 'a string', message: 'hello' },
+    { name: 'an empty string', message: '' },
+    { name: 'an ArrayBuffer', message: new ArrayBuffer(2) },
+    { name: 'a Uint8Array', message: new Uint8Array([1]) },
+    { name: 'a Uint16Array', message: new Uint16Array([1]) },
+    { name: 'a DataView', message: new DataView(new ArrayBuffer(1)) },
+  ])('accepts $name', ({ message }) => {
+    expect(() => checkBroadcastMessage(message)).not.toThrow();
+  });
+
+  it.each([
+    { name: 'an array', message: [1, 2] },
+    { name: 'a plain object', message: { a: 1 } },
+    { name: 'a number', message: 1 },
+    { name: 'null', message: null },
+    { name: 'undefined', message: undefined },
+  ])('refuses $name with a TypeError', ({ message }) => {
+    expect(() => checkBroadcastMessage(message)).toThrow(TypeError);
+    expect(() => checkBroadcastMessage(message)).toThrow(
+      'message must be a string, an ArrayBuffer or an ArrayBufferView',
+    );
   });
 });
 

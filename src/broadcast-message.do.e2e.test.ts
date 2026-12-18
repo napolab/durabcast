@@ -1415,6 +1415,31 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
   // The keys are stored together in one value (128 KiB at most on a KV-backed object, which
   // Miniflare does not enforce), so a key longer than MAX_IDEMPOTENCY_KEY_LENGTH is refused
   // synchronously, before the storage read: nothing is sent and nothing is written.
+  // Over RPC a message has no static type. A keyed broadcast refuses anything but a string, an
+  // ArrayBuffer or a view synchronously, before the storage read: an array or a plain object
+  // would otherwise be digested from a lossy copy.
+  it.each([
+    { name: 'an array', message: [1, 2] },
+    { name: 'a plain object', message: { a: 1 } },
+  ])('a keyed broadcast refuses $name with a TypeError, delivering and storing nothing', async ({ message }) => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+      const get = vi.spyOn(state.storage, 'get');
+
+      expect(() =>
+        (instance as unknown as BroadcastMessage).broadcast(message as unknown as string, { idempotencyKey: 'k' }),
+      ).toThrow(TypeError);
+
+      expect(server.send).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toBeUndefined();
+    });
+  });
+
   it('refuses a key longer than 128 characters before delivering or storing anything', async () => {
     const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
 
@@ -1514,6 +1539,39 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
         await expect(
           (instance as unknown as BroadcastMessage).broadcast(binary, { idempotencyKey: 'k' }),
         ).rejects.toThrow(IdempotencyKeyConflictError);
+      });
+    });
+
+    // A TypedArray is sent as the bytes it covers: two views with different bytes are
+    // different messages even when copying them element by element to 8 bits would agree.
+    it('TypedArrays with different bytes are different messages (no 8-bit truncation)', async () => {
+      const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+        await instance.createRoom('room1', 'user1');
+        const [server] = state.getWebSockets();
+        vi.spyOn(server, 'send');
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const send = (message: unknown) =>
+          (instance as unknown as BroadcastMessage).broadcast(message as ArrayBuffer, { idempotencyKey: 'k' });
+
+        await send(new Uint16Array([0x100]));
+        await expect(send(new Uint16Array([0x200]))).rejects.toThrow(IdempotencyKeyConflictError);
+        await expect(send(new Uint16Array([0x100]))).resolves.toBeUndefined();
+        expect(server.send).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    // A view and an ArrayBuffer with the same bytes reach clients as the same binary frame.
+    it('a view and an ArrayBuffer with the same bytes are the same message', async () => {
+      const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+      await runInDurableObject(stub, async (instance: InternalBroadcastMessage) => {
+        const send = (message: unknown) =>
+          (instance as unknown as BroadcastMessage).broadcast(message as ArrayBuffer, { idempotencyKey: 'k' });
+
+        await send(new Uint8Array([9, 1, 2, 3, 9]).subarray(1, 4));
+        await expect(send(new Uint8Array([1, 2, 3]).buffer)).resolves.toBeUndefined();
       });
     });
 
@@ -1701,6 +1759,20 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
       await vi.waitFor(() => expect(received).toEqual(['first', 'after']));
       client.close();
     });
+  });
+
+  // The reviewed probe: over RPC a TypedArray stays a TypedArray. The same key with another
+  // Uint16Array is a conflict, not a silent duplicate.
+  it('over RPC, the same key with another TypedArray rejects as a conflict', async () => {
+    const stub = env.BROADCAST_MESSAGE.getByName(`typed-${crypto.randomUUID()}`);
+    const rpc = stub as unknown as Rpc;
+
+    await rpc.broadcast(new Uint16Array([0x100]) as unknown as string, { idempotencyKey: 'k' });
+    const error = await rpc
+      .broadcast(new Uint16Array([0x200]) as unknown as string, { idempotencyKey: 'k' })
+      .catch((caught: unknown) => caught);
+
+    expect(isIdempotencyKeyConflict(error)).toBe(true);
   });
 
   // Over RPC the conflict arrives as a plain Error; isIdempotencyKeyConflict recognizes it.

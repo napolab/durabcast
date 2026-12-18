@@ -1,7 +1,7 @@
 import { retryable } from 'cloudflare:durable-objects';
 import { DurableObject } from 'cloudflare:workers';
 import { createApp } from './app';
-import { messageDigest } from './message-digest';
+import { checkBroadcastMessage, messageDigest } from './message-digest';
 import {
   type Alarm,
   DEFAULT_INTERVAL,
@@ -153,6 +153,9 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
    *
    * A key longer than `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters throws
    * `IdempotencyKeyTooLongError` (a `TypeError`) synchronously, before anything is delivered.
+   * So does a keyed call whose message is not a string, an ArrayBuffer or an ArrayBufferView
+   * (a plain `TypeError`; RPC callers have no static type). A view is digested as the bytes it
+   * covers, the bytes it is sent as.
    */
   broadcast(message: string | ArrayBuffer, options: BroadcastOptions = {}): void | Promise<void> {
     const { excludes = [], uid = [], idempotencyKey } = options;
@@ -162,6 +165,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
       return;
     }
     checkIdempotencyKey(idempotencyKey);
+    checkBroadcastMessage(message);
     // The digest first: it is not storage I/O, so other events may run while it is computed.
     // The storage read and the dispatch after it stay one step: storage I/O keeps the input
     // gate closed, so no other event interleaves between them.
