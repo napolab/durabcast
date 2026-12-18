@@ -12,6 +12,24 @@ export const DEFAULT_TIMEOUT = 60 * 1000;
 // how many idempotency keys a room remembers (the newest ones): a retried keyed broadcast is
 // delivered once while its key is among them
 export const MAX_RECENT_KEYS = 256;
+// the longest idempotency key broadcast accepts, in UTF-16 code units. The recent keys are put
+// as one ctx.storage value (128 KiB at most on a key-value-backed object), and a string takes
+// at most 2 bytes per unit there: MAX_RECENT_KEYS keys of this length stay within 64 KiB.
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+
+export class IdempotencyKeyTooLongError extends TypeError {
+  constructor(readonly length: number) {
+    super(`idempotencyKey is ${length} characters long; at most ${MAX_IDEMPOTENCY_KEY_LENGTH} are allowed`);
+    this.name = 'IdempotencyKeyTooLongError';
+  }
+}
+
+// broadcast's entry check, before any I/O: a longer key would let the stored list outgrow the
+// storage value limit, and the put (not awaited) would then fail with only a log line.
+export const checkIdempotencyKey = (key: string): string => {
+  if (key.length > MAX_IDEMPOTENCY_KEY_LENGTH) throw new IdempotencyKeyTooLongError(key.length);
+  return key;
+};
 
 export type RoomConfig = {
   readonly clientMessages: 'relay' | 'ignore'; // #22

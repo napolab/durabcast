@@ -175,7 +175,11 @@ new_classes = ["BroadcastMessage"]
 The example validates input with `hono/validator`, so it needs no extra dependency. Any Hono validator (for example `@hono/zod-validator`) works the same way.
 
 ```ts
-import { BroadcastMessage, type BroadcastMessageAppType } from "durabcast";
+import {
+  BroadcastMessage,
+  type BroadcastMessageAppType,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+} from "durabcast";
 import { Hono } from "hono";
 import { hc } from "hono/client";
 import { validator } from "hono/validator";
@@ -244,10 +248,13 @@ const route = app
         retry: { maxRetries: 3, timeoutMs: 5_000 },
       });
 
-      // One key per message: a retried call carries the same key and delivers nothing twice
-      await stub.broadcast(c.req.valid("json").message, {
-        idempotencyKey: c.req.header("Idempotency-Key") ?? crypto.randomUUID(),
-      });
+      // One key per message: a retried call carries the same key and delivers nothing twice.
+      // broadcast() throws on a key longer than MAX_IDEMPOTENCY_KEY_LENGTH (128): check it first.
+      const idempotencyKey = c.req.header("Idempotency-Key") ?? crypto.randomUUID();
+      if (idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+        return c.text(`Idempotency-Key must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`, 400);
+      }
+      await stub.broadcast(c.req.valid("json").message, { idempotencyKey });
       return c.json(null, 200);
     },
   );
@@ -593,7 +600,8 @@ await stub.broadcast(JSON.stringify(event), { idempotencyKey: event.id });
 Do not add your own retry loop around the call: it would multiply with the runtime's retries. If you do resend the same message yourself (for example from a queue consumer), reuse the same key.
 
 - **Window.** Exactly-once holds while the key is among the room's last 256 keys. A key that has been pushed out by 256 newer ones is delivered again.
-- **Storage.** The keys are stored in `ctx.storage` under `"durabcast:recent-idempotency-keys"` (exported as `RECENT_KEYS_STORAGE_KEY`), all in one value, so they survive hibernation and eviction. Do not use that key yourself, and keep keys short (a UUID is fine): a value is limited to 128 KiB on a key-value-backed Durable Object. A broadcast to an empty room still remembers its key, so a retry after someone connected delivers nothing either.
+- **Storage.** The keys are stored in `ctx.storage` under `"durabcast:recent-idempotency-keys"` (exported as `RECENT_KEYS_STORAGE_KEY`), all in one value, so they survive hibernation and eviction. Do not use that key yourself. A broadcast to an empty room still remembers its key, so a retry after someone connected delivers nothing either.
+- **Key length.** A key may be at most `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters (UTF-16 code units; a UUID is 36). `broadcast()` throws `IdempotencyKeyTooLongError`, a `TypeError`, synchronously for a longer key, before it delivers or stores anything (over RPC the call rejects). The limit keeps the 256 stored keys within 64 KiB, under the 128 KiB value limit of a key-value-backed Durable Object; without it the write would fail after the messages went out, and the key would silently not be remembered. Validate keys that come from outside (a request header, say) before the call, as the Worker above does.
 - **Order.** The storage write is issued before the sends, so the output gate holds the messages (and the RPC reply) until the key is durable.
 - **Synchronous without a key.** `broadcast()` returns `void | Promise<void>`: without a key it delivers before it returns, as before; with a key it returns a promise, because it reads the keys first. Over RPC both are awaited the same way.
 - **Arguments.** Retries need structured-cloneable arguments: `excludes` (a list of `WebSocket`s) cannot be sent over RPC, so use it only inside the object. Calls that pass a stub, a function, a `ReadableStream` or use promise pipelining are not retried.

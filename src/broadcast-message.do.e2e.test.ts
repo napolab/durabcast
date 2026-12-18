@@ -3,6 +3,8 @@ import { vi } from 'vitest';
 import {
   BroadcastMessage,
   type BroadcastMessageOptions,
+  IdempotencyKeyTooLongError,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   RECENT_KEYS_STORAGE_KEY,
   RoomDidNotSettleError,
   type WebSocketAttachment,
@@ -1375,6 +1377,30 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
     });
   });
 
+  // The keys are stored together in one value (128 KiB at most on a KV-backed object, which
+  // Miniflare does not enforce), so a key longer than MAX_IDEMPOTENCY_KEY_LENGTH is refused
+  // synchronously, before the storage read: nothing is sent and nothing is written.
+  it('refuses a key longer than 128 characters before delivering or storing anything', async () => {
+    const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
+
+    await runInDurableObject(stub, async (instance: InternalBroadcastMessage, state) => {
+      await instance.createRoom('room1', 'user1');
+      const [server] = state.getWebSockets();
+      vi.spyOn(server, 'send');
+      const tooLong = 'k'.repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1);
+
+      expect(() => instance.broadcast('x', { idempotencyKey: tooLong })).toThrow(IdempotencyKeyTooLongError);
+      expect(() => instance.broadcast('x', { idempotencyKey: tooLong })).toThrow(TypeError);
+      expect(server.send).not.toHaveBeenCalled();
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toBeUndefined();
+
+      const longest = 'k'.repeat(MAX_IDEMPOTENCY_KEY_LENGTH);
+      await instance.broadcast('y', { idempotencyKey: longest });
+      expect(server.send).toHaveBeenCalledWith('y');
+      expect(await state.storage.get(RECENT_KEYS_STORAGE_KEY)).toEqual([longest]);
+    });
+  });
+
   it('a key used on an empty room is still remembered: a retry after a connect delivers nothing', async () => {
     const stub = env.BROADCAST_MESSAGE.get(env.BROADCAST_MESSAGE.newUniqueId());
 
@@ -1442,6 +1468,30 @@ describe('BroadcastMessage idempotent broadcast (automatic retries)', () => {
     expect((await post('next', 'j')).status).toBe(200);
 
     await vi.waitFor(() => expect(received).toEqual(['once', 'next']));
+    client.close();
+  });
+
+  it('the example Worker answers 400 to an Idempotency-Key longer than 128 characters', async () => {
+    const roomId = `worker-${crypto.randomUUID()}`;
+    const res = await SELF.fetch(`http://localhost/rooms/${roomId}?uid=user1`, { headers: { Upgrade: 'websocket' } });
+    const client = res.webSocket;
+    if (client === null) throw new Error('no websocket');
+    client.accept();
+    const received: unknown[] = [];
+    client.addEventListener('message', (event) => received.push(event.data));
+    const post = (message: string, key: string) =>
+      SELF.fetch(`http://localhost/rooms/${roomId}/broadcast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+        body: JSON.stringify({ message }),
+      });
+
+    const refused = await post('long', 'k'.repeat(129));
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toBe('Idempotency-Key must be at most 128 characters');
+    expect((await post('longest', 'k'.repeat(128))).status).toBe(200);
+
+    await vi.waitFor(() => expect(received).toEqual(['longest']));
     client.close();
   });
 

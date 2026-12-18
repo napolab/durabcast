@@ -11,6 +11,7 @@ import {
   type RoomEvent,
   type Snapshot,
   alarmOf,
+  checkIdempotencyKey,
   createRoomMachine,
   isStale,
   lastSeenOf,
@@ -139,6 +140,9 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
    * nothing, so a call the runtime retries is delivered once. The keys are kept in
    * `ctx.storage` (`RECENT_KEYS_STORAGE_KEY`), and the call returns a promise because it reads
    * them first. Without a key the call is synchronous, and a retried call delivers again.
+   *
+   * A key longer than `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters throws
+   * `IdempotencyKeyTooLongError` (a `TypeError`) synchronously, before anything is delivered.
    */
   broadcast(message: string | ArrayBuffer, options: BroadcastOptions = {}): void | Promise<void> {
     const { excludes = [], uid = [], idempotencyKey } = options;
@@ -147,6 +151,7 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
       this.dispatch({ kind: 'published', data: message, target }, { kind: 'unknown' });
       return;
     }
+    checkIdempotencyKey(idempotencyKey);
     // Storage I/O keeps the input gate closed, so no other event interleaves before dispatch.
     return this.ctx.storage.get<string[]>(RECENT_KEYS_STORAGE_KEY).then((keys) => {
       this.dispatch(
@@ -288,7 +293,12 @@ class BroadcastMessage<E extends Env = Env> extends DurableObject<E['Bindings']>
   }
 }
 
-export { MAX_RECENT_KEYS, RoomDidNotSettleError } from './room-machine';
+export {
+  IdempotencyKeyTooLongError,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+  MAX_RECENT_KEYS,
+  RoomDidNotSettleError,
+} from './room-machine';
 export {
   BroadcastMessage,
   type BroadcastMessageOptions,

@@ -47,8 +47,9 @@ export type BroadcastOptions = {
   /**
    * Makes the broadcast idempotent: a key among the room's last 256 keys delivers nothing, so a
    * call the runtime retries (automatic retries) is delivered once. Use a fresh key (e.g.
-   * `crypto.randomUUID()`) per message and reuse it only for the same message. Keep it short:
-   * the keys are stored together in one ctx.storage value.
+   * `crypto.randomUUID()`) per message and reuse it only for the same message. At most
+   * `MAX_IDEMPOTENCY_KEY_LENGTH` (128) characters: the keys are stored together in one
+   * ctx.storage value, and a longer key throws `IdempotencyKeyTooLongError` (a TypeError).
    */
   idempotencyKey?: string;
 };

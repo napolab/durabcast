@@ -4,7 +4,11 @@ import { validator } from 'hono/validator';
 import { uidQueryValidator } from './broadcast-message.do/app/uid-query';
 import { upgrade } from './middleware/upgrade';
 
-import type { BroadcastMessage, BroadcastMessageAppType } from './broadcast-message.do';
+import {
+  type BroadcastMessage,
+  type BroadcastMessageAppType,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+} from './broadcast-message.do';
 
 type Env = {
   Bindings: {
@@ -52,10 +56,13 @@ const route = app
         retry: { maxRetries: 3, timeoutMs: 5_000 },
       });
 
-      // one key per message: a retried call carries the same key and delivers nothing twice
-      await stub.broadcast(c.req.valid('json').message, {
-        idempotencyKey: c.req.header('Idempotency-Key') ?? crypto.randomUUID(),
-      });
+      // one key per message: a retried call carries the same key and delivers nothing twice.
+      // broadcast() refuses a key longer than MAX_IDEMPOTENCY_KEY_LENGTH, so check the header first.
+      const idempotencyKey = c.req.header('Idempotency-Key') ?? crypto.randomUUID();
+      if (idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+        return c.text(`Idempotency-Key must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`, 400);
+      }
+      await stub.broadcast(c.req.valid('json').message, { idempotencyKey });
       return c.json(null, 200);
     },
   );

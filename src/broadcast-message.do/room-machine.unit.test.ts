@@ -3,6 +3,8 @@ import {
   type CloseCause,
   type Conn,
   type Delivery,
+  IdempotencyKeyTooLongError,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_RECENT_KEYS,
   type RecentKeys,
   type Room,
@@ -12,6 +14,7 @@ import {
   type RoomEvent,
   type Snapshot,
   alarmOf,
+  checkIdempotencyKey,
   closeFrame,
   createRoomMachine,
   isStale,
@@ -1387,5 +1390,44 @@ describe('idempotency of a keyed broadcast', () => {
 
   it('remembers MAX_RECENT_KEYS = 256 keys', () => {
     expect(MAX_RECENT_KEYS).toBe(256);
+  });
+});
+
+// The keys are put as one ctx.storage value, limited to 128 KiB on a KV-backed object. A
+// string is stored at up to 2 bytes per UTF-16 code unit, so MAX_RECENT_KEYS keys of at most
+// MAX_IDEMPOTENCY_KEY_LENGTH units stay within 64 KiB. Longer keys are refused before any I/O.
+describe('idempotency key length', () => {
+  it('caps a key at 128 UTF-16 code units, which keeps the stored list under 128 KiB', () => {
+    expect(MAX_IDEMPOTENCY_KEY_LENGTH).toBe(128);
+    expect(MAX_RECENT_KEYS * MAX_IDEMPOTENCY_KEY_LENGTH * 2).toBeLessThanOrEqual(128 * 1024);
+  });
+
+  it.each([
+    { name: 'empty', key: '' },
+    { name: 'a UUID', key: '6f1c1b0e-6d4e-4f53-9a0e-3c1f5b7a2d10' },
+    { name: '127 units', key: 'a'.repeat(127) },
+    { name: '128 units (the limit)', key: 'a'.repeat(128) },
+    { name: '128 multi-byte characters', key: '€'.repeat(128) },
+    { name: '64 surrogate pairs = 128 units', key: '😀'.repeat(64) },
+  ])('accepts a key: $name', ({ key }) => {
+    expect(checkIdempotencyKey(key)).toBe(key);
+  });
+
+  it.each([
+    { name: '129 units', key: 'a'.repeat(129), length: 129 },
+    { name: '65 surrogate pairs = 130 units', key: '😀'.repeat(65), length: 130 },
+    { name: '20 000 units', key: 'a'.repeat(20_000), length: 20_000 },
+  ])('refuses a key: $name', ({ key, length }) => {
+    expect(() => checkIdempotencyKey(key)).toThrow(IdempotencyKeyTooLongError);
+    expect(() => checkIdempotencyKey(key)).toThrow(TypeError);
+    expect(() => checkIdempotencyKey(key)).toThrow(
+      `idempotencyKey is ${length} characters long; at most 128 are allowed`,
+    );
+  });
+
+  it('names the error', () => {
+    const error = new IdempotencyKeyTooLongError(129);
+    expect(error.name).toBe('IdempotencyKeyTooLongError');
+    expect(error.length).toBe(129);
   });
 });

@@ -30,7 +30,9 @@
 //   them as KeysUnknown. A key not among them is remembered (KeysUnsaved, the Remember
 //   effect puts the newest MAX_KEYS, then Remembered) and the message is published; a key
 //   among them is the same room. A runtime retry of a call that already ran is the same
-//   action again with the same key.
+//   action again with the same key. A key longer than MAX_IDEMPOTENCY_KEY_LENGTH (128) is
+//   refused by broadcast() before the storage read (no event, nothing changes), which keeps
+//   the stored list within one storage value: every key modelled here is a valid one.
 //
 // Constants (instances at the bottom)
 //   CLIENT_MODE    "relay" | "ignore"          option clientMessages (#22)
